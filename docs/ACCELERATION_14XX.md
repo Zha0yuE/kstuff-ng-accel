@@ -4,6 +4,10 @@ Status: **experimental fork patch set**, validated on one retail PS5 running
 firmware 14.42. The code lives on top of upstream PR #108, commit
 `21699f1ecd9a8ac7e02a5579195bf3cf62719436`.
 
+> This document records the earlier **Opt2** release. The latest fork release
+> is E2 with the validated 768 KiB window; see
+> [`ACCELERATION_E2_768K.md`](ACCELERATION_E2_768K.md).
+
 The tested payload is attached to the fork release
 [`accel-opt2-14.42`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-opt2-14.42):
 

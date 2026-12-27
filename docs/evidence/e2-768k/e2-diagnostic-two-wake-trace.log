@@ -1,0 +1,399 @@
+t=53757 event=power_monitor_start fw=0x14420001
+t=53766 event=state state=1000 working=1 pattern=0x1000003e8 validation=1 await=0
+t=53767 event=resume_call state=1000 validation=1 await=0 gate_closed=1
+t=53769 event=manager_resume_enter reuse=0 mounts=0 requested=0x0 await=0 early_armed=0 early_failed=0
+t=53771 event=restore_ready_enter reuse=0 installed=0 reboot_required=0
+t=53772 event=run_install_call reuse=0
+t=53773 event=install_begin fw=0x14420001 reboot_required=0
+t=53776 event=msgbuf_enter fw=0x14420000 target=1
+t=53777 event=msgbuf_transport_init_begin
+t=54850 event=msgbuf_transport_init_done
+t=54852 event=msgbuf_backend_ready
+t=55522 event=race_begin target=0x88002e30 cmd=0x78000751 copy=0x171140
+t=55523 event=send_prepared seq=5 command=0x20303005
+t=57386 event=header_seen consumed=1 consumed_ms=1861 writes=231233 reply_complete=1
+t=57511 event=task_idle rc=0
+t=57554 event=send_out result=0
+t=57557 event=race_return result=0
+t=58717 event=race_begin target=0x88002e38 cmd=0x780007d1 copy=0x171140
+t=58720 event=send_prepared seq=8 command=0x20303008
+t=60314 event=header_seen consumed=1 consumed_ms=1591 writes=199617 reply_complete=1
+t=60428 event=task_idle rc=0
+t=60471 event=send_out result=0
+t=60474 event=race_return result=0
+t=61469 event=race_begin target=0x88002e50 cmd=0x88000751 copy=0x171140
+t=61472 event=send_prepared seq=10 command=0x2030300a
+t=62939 event=header_seen consumed=1 consumed_ms=1464 writes=184513 reply_complete=1
+t=63057 event=task_idle rc=0
+t=63099 event=send_out result=0
+t=63102 event=race_return result=0
+t=64088 event=race_begin target=0x7981f2a0 cmd=0x79200c00 copy=0x171140
+t=64089 event=send_prepared seq=12 command=0x2030300c
+t=65554 event=header_seen consumed=1 consumed_ms=1463 writes=184001 reply_complete=1
+t=65668 event=task_idle rc=0
+t=65710 event=send_out result=0
+t=65714 event=race_return result=0
+t=67824 event=kqueue_fallback reply_complete=0 layout_known=1
+t=68826 event=kqueue_return events=1 flags=0x0 result=0
+t=68881 event=msgbuf_run_done result=0
+t=68882 event=run_install_return result=0 installed=1
+t=68884 event=manager_resume_done result=0
+t=68890 event=resume_workers_begin mounts=0
+t=68891 event=resume_workers_done failed=0
+t=128392 event=state state=500 working=1 pattern=0x1000001f4 validation=0 await=0
+t=138854 event=state state=300 working=0 pattern=0x10000012c validation=0 await=0
+t=139463 event=gate_complete request=0x20 ready=1 state_seen_gate_closed=1
+t=177232 event=state state=1000 working=1 pattern=0x3000003e8 validation=1 await=1
+t=177343 event=resume_call state=1000 validation=1 await=0 gate_closed=1
+t=177344 event=manager_resume_enter reuse=0 mounts=1 requested=0x1 await=0 early_armed=0 early_failed=0
+t=179964 event=restore_ready_enter reuse=0 installed=0 reboot_required=0
+t=179966 event=run_install_call reuse=0
+t=179967 event=install_begin fw=0x14420001 reboot_required=0
+t=179968 event=msgbuf_enter fw=0x14420000 target=1
+t=179969 event=msgbuf_transport_init_begin
+t=180843 event=msgbuf_transport_init_done
+t=180844 event=msgbuf_backend_ready
+t=181416 event=race_begin target=0x88002e30 cmd=0x78000751 copy=0x171140
+t=181418 event=send_prepared seq=6 command=0x20303006
+t=183120 event=header_seen consumed=1 consumed_ms=1699 writes=215857 reply_complete=1
+t=183239 event=task_idle rc=0
+t=183281 event=send_out result=0
+t=183285 event=race_return result=0
+t=184445 event=race_begin target=0x88002e38 cmd=0x780007d1 copy=0x171140
+t=184450 event=send_prepared seq=9 command=0x20303009
+t=186313 event=header_seen consumed=1 consumed_ms=1859 writes=236449 reply_complete=1
+t=186432 event=task_idle rc=0
+t=186474 event=send_out result=0
+t=186478 event=race_return result=0
+t=187466 event=race_begin target=0x88002e50 cmd=0x88000751 copy=0x171140
+t=187468 event=send_prepared seq=11 command=0x2030300b
+t=189330 event=header_seen consumed=1 consumed_ms=1859 writes=236465 reply_complete=1
+t=189451 event=task_idle rc=0
+t=189493 event=send_out result=0
+t=189496 event=race_return result=0
+t=190487 event=race_begin target=0x7981f2a0 cmd=0x79200c00 copy=0x171140
+t=190492 event=send_prepared seq=13 command=0x2030300d
+t=192355 event=header_seen consumed=1 consumed_ms=1859 writes=236593 reply_complete=1
+t=192475 event=task_idle rc=0
+t=192517 event=send_out result=0
+t=192520 event=race_return result=0
+t=195104 event=kqueue_fallback reply_complete=0 layout_known=1
+t=196105 event=kqueue_return events=1 flags=0x0 result=0
+t=196160 event=msgbuf_run_done result=0
+t=196161 event=run_install_return result=0 installed=1
+t=196163 event=manager_resume_done result=0
+t=196169 event=resume_workers_begin mounts=1
+t=196173 event=resume_workers_done failed=0
+t=196174 event=gate_complete request=0x1 ready=1 state_seen_gate_closed=0
+t=290588 event=state state=100 working=0 pattern=0x100000064 validation=0 await=0
+t=57771 event=power_monitor_start fw=0x14420001
+t=57778 event=state state=1000 working=1 pattern=0x1000003e8 validation=1 await=0
+t=57779 event=resume_call state=1000 validation=1 await=0 gate_closed=1
+t=57781 event=manager_resume_enter reuse=0 mounts=0 requested=0x0 await=0 early_armed=0 early_failed=0
+t=57782 event=restore_ready_enter reuse=0 installed=0 reboot_required=0
+t=57784 event=run_install_call reuse=0
+t=57785 event=race_profile name=cold copy=0x80000 first=1
+t=57787 event=install_begin fw=0x14420001 reboot_required=0
+t=57788 event=msgbuf_enter fw=0x14420000 target=1
+t=57792 event=msgbuf_transport_init_begin
+t=58654 event=msgbuf_transport_init_done
+t=58655 event=msgbuf_backend_ready
+t=59235 event=race_begin target=0x88002e30 cmd=0x78000751 copy=0x80000
+t=59237 event=send_prepared seq=5 command=0x20303005 copy=0x80000
+t=59749 event=header_seen consumed=1 consumed_ms=508 writes=63969 reply_complete=1 copy=0x80000
+t=59865 event=task_idle rc=0
+t=59907 event=send_out result=0
+t=59910 event=race_return result=0
+t=61064 event=race_begin target=0x88002e38 cmd=0x780007d1 copy=0x80000
+t=61066 event=send_prepared seq=8 command=0x20303008 copy=0x80000
+t=61578 event=header_seen consumed=1 consumed_ms=509 writes=63889 reply_complete=1 copy=0x80000
+t=61696 event=task_idle rc=0
+t=61738 event=send_out result=0
+t=61741 event=race_return result=0
+t=62737 event=race_begin target=0x88002e50 cmd=0x88000751 copy=0x80000
+t=62738 event=send_prepared seq=10 command=0x2030300a copy=0x80000
+t=63250 event=header_seen consumed=1 consumed_ms=509 writes=63937 reply_complete=1 copy=0x80000
+t=63374 event=task_idle rc=0
+t=63416 event=send_out result=0
+t=63420 event=race_return result=0
+t=64403 event=race_begin target=0x7981f2a0 cmd=0x79200c00 copy=0x80000
+t=64404 event=send_prepared seq=12 command=0x2030300c copy=0x80000
+t=64916 event=header_seen consumed=1 consumed_ms=507 writes=62577 reply_complete=1 copy=0x80000
+t=65029 event=task_idle rc=0
+t=65071 event=send_out result=0
+t=65075 event=race_return result=0
+t=67594 event=kqueue_fallback reply_complete=0 layout_known=1
+t=68596 event=kqueue_return events=1 flags=0x0 result=0
+t=68651 event=msgbuf_run_done result=0
+t=68652 event=run_install_return result=0 installed=1
+t=68654 event=manager_resume_done result=0
+t=68660 event=resume_workers_begin mounts=0
+t=68661 event=resume_workers_done failed=0
+t=131014 event=state state=500 working=1 pattern=0x1000001f4 validation=0 await=0
+t=149562 event=state state=300 working=0 pattern=0x10000012c validation=0 await=0
+t=150070 event=gate_complete request=0x20 ready=1 state_seen_gate_closed=1
+t=52578 event=power_monitor_start fw=0x14420001
+t=52585 event=state state=1000 working=1 pattern=0x1000003e8 validation=1 await=0
+t=52586 event=resume_call state=1000 validation=1 await=0 gate_closed=1
+t=52587 event=manager_resume_enter reuse=0 mounts=0 requested=0x0 await=0 early_armed=0 early_failed=0
+t=52589 event=restore_ready_enter reuse=0 installed=0 reboot_required=0
+t=52591 event=run_install_call reuse=0
+t=52592 event=install_begin fw=0x14420001 reboot_required=0
+t=52594 event=msgbuf_enter fw=0x14420000 target=1
+t=52595 event=msgbuf_transport_init_begin
+t=53659 event=msgbuf_transport_init_done
+t=53660 event=msgbuf_backend_ready
+t=54330 event=race_begin target=0x88002e30 cmd=0x78000751 copy=0x100000
+t=54331 event=send_prepared seq=5 command=0x20303005 copy=0x100000
+t=55626 event=header_seen consumed=1 consumed_ms=1291 writes=159905 reply_complete=1 copy=0x100000
+t=55744 event=task_idle rc=0
+t=55787 event=send_out result=0
+t=55790 event=race_return result=0
+t=56953 event=race_begin target=0x88002e38 cmd=0x780007d1 copy=0x100000
+t=56955 event=send_prepared seq=8 command=0x20303008 copy=0x100000
+t=58249 event=header_seen consumed=1 consumed_ms=1290 writes=160049 reply_complete=1 copy=0x100000
+t=58376 event=task_idle rc=0
+t=58418 event=send_out result=0
+t=58421 event=race_return result=0
+t=59401 event=race_begin target=0x88002e50 cmd=0x88000751 copy=0x100000
+t=59403 event=send_prepared seq=10 command=0x2030300a copy=0x100000
+t=60697 event=header_seen consumed=1 consumed_ms=1291 writes=160753 reply_complete=1 copy=0x100000
+t=60824 event=task_idle rc=0
+t=60866 event=send_out result=0
+t=60874 event=race_return result=0
+t=61858 event=race_begin target=0x7981f2a0 cmd=0x79200c00 copy=0x100000
+t=61859 event=send_prepared seq=12 command=0x2030300c copy=0x100000
+t=63154 event=header_seen consumed=1 consumed_ms=1290 writes=158785 reply_complete=1 copy=0x100000
+t=63274 event=task_idle rc=0
+t=63316 event=send_out result=0
+t=63320 event=race_return result=0
+t=65914 event=kqueue_fallback reply_complete=0 layout_known=1
+t=66916 event=kqueue_return events=1 flags=0x0 result=0
+t=66971 event=msgbuf_run_done result=0
+t=66972 event=run_install_return result=0 installed=1
+t=66974 event=manager_resume_done result=0
+t=66980 event=resume_workers_begin mounts=0
+t=66981 event=resume_workers_done failed=0
+t=115314 event=state state=500 working=1 pattern=0x1000001f4 validation=0 await=0
+t=125772 event=state state=300 working=0 pattern=0x10000012c validation=0 await=0
+t=126379 event=gate_complete request=0x20 ready=1 state_seen_gate_closed=1
+t=162129 event=state state=1000 working=1 pattern=0x3000003e8 validation=1 await=1
+t=162240 event=resume_call state=1000 validation=1 await=0 gate_closed=1
+t=162241 event=manager_resume_enter reuse=0 mounts=1 requested=0x1 await=0 early_armed=0 early_failed=0
+t=165866 event=restore_ready_enter reuse=0 installed=0 reboot_required=0
+t=165868 event=run_install_call reuse=0
+t=165869 event=install_begin fw=0x14420001 reboot_required=0
+t=165870 event=msgbuf_enter fw=0x14420000 target=1
+t=165872 event=msgbuf_transport_init_begin
+t=166745 event=msgbuf_transport_init_done
+t=166746 event=msgbuf_backend_ready
+t=167318 event=race_begin target=0x88002e30 cmd=0x78000751 copy=0x100000
+t=167319 event=send_prepared seq=6 command=0x20303006 copy=0x100000
+t=168337 event=header_seen consumed=1 consumed_ms=1015 writes=128721 reply_complete=1 copy=0x100000
+t=168455 event=task_idle rc=0
+t=168497 event=send_out result=0
+t=168501 event=race_return result=0
+t=169651 event=race_begin target=0x88002e38 cmd=0x780007d1 copy=0x100000
+t=169653 event=send_prepared seq=9 command=0x20303009 copy=0x100000
+t=170949 event=header_seen consumed=1 consumed_ms=1293 writes=163041 reply_complete=1 copy=0x100000
+t=171068 event=task_idle rc=0
+t=171110 event=send_out result=0
+t=171113 event=race_return result=0
+t=172103 event=race_begin target=0x88002e50 cmd=0x88000751 copy=0x100000
+t=172105 event=send_prepared seq=11 command=0x2030300b copy=0x100000
+t=173402 event=header_seen consumed=1 consumed_ms=1293 writes=163537 reply_complete=1 copy=0x100000
+t=173521 event=task_idle rc=0
+t=173563 event=send_out result=0
+t=173566 event=race_return result=0
+t=174555 event=race_begin target=0x7981f2a0 cmd=0x79200c00 copy=0x100000
+t=174556 event=send_prepared seq=13 command=0x2030300d copy=0x100000
+t=175851 event=header_seen consumed=1 consumed_ms=1293 writes=163329 reply_complete=1 copy=0x100000
+t=175971 event=task_idle rc=0
+t=176014 event=send_out result=0
+t=176017 event=race_return result=0
+t=178603 event=kqueue_fallback reply_complete=0 layout_known=1
+t=179605 event=kqueue_return events=1 flags=0x0 result=0
+t=179660 event=msgbuf_run_done result=0
+t=179661 event=run_install_return result=0 installed=1
+t=179663 event=manager_resume_done result=0
+t=179669 event=resume_workers_begin mounts=1
+t=179673 event=resume_workers_done failed=0
+t=179674 event=gate_complete request=0x1 ready=1 state_seen_gate_closed=0
+t=232989 event=state state=500 working=1 pattern=0x1000001f4 validation=0 await=0
+t=243034 event=state state=300 working=0 pattern=0x10000012c validation=0 await=0
+t=243545 event=gate_complete request=0x20 ready=1 state_seen_gate_closed=1
+t=274210 event=state state=1000 working=1 pattern=0x3000003e8 validation=1 await=1
+t=274318 event=resume_call state=1000 validation=1 await=0 gate_closed=1
+t=274319 event=manager_resume_enter reuse=0 mounts=1 requested=0x1 await=0 early_armed=0 early_failed=0
+t=277542 event=restore_ready_enter reuse=0 installed=0 reboot_required=0
+t=277543 event=run_install_call reuse=0
+t=277545 event=install_begin fw=0x14420001 reboot_required=0
+t=277549 event=msgbuf_enter fw=0x14420000 target=1
+t=277553 event=msgbuf_transport_init_begin
+t=278426 event=msgbuf_transport_init_done
+t=278427 event=msgbuf_backend_ready
+t=279000 event=race_begin target=0x88002e30 cmd=0x78000751 copy=0x100000
+t=279002 event=send_prepared seq=6 command=0x20303006 copy=0x100000
+t=280019 event=header_seen consumed=1 consumed_ms=1014 writes=128369 reply_complete=1 copy=0x100000
+t=280138 event=task_idle rc=0
+t=280181 event=send_out result=0
+t=280184 event=race_return result=0
+t=281336 event=race_begin target=0x88002e38 cmd=0x780007d1 copy=0x100000
+t=281337 event=send_prepared seq=9 command=0x20303009 copy=0x100000
+t=282443 event=header_seen consumed=1 consumed_ms=1101 writes=139473 reply_complete=1 copy=0x100000
+t=282561 event=task_idle rc=0
+t=282603 event=send_out result=0
+t=282606 event=race_return result=0
+t=283597 event=race_begin target=0x88002e50 cmd=0x88000751 copy=0x100000
+t=283598 event=send_prepared seq=11 command=0x2030300b copy=0x100000
+t=284892 event=header_seen consumed=1 consumed_ms=1290 writes=162817 reply_complete=1 copy=0x100000
+t=285011 event=task_idle rc=0
+t=285053 event=send_out result=0
+t=285056 event=race_return result=0
+t=286047 event=race_begin target=0x7981f2a0 cmd=0x79200c00 copy=0x100000
+t=286048 event=send_prepared seq=13 command=0x2030300d copy=0x100000
+t=287073 event=header_seen consumed=1 consumed_ms=1021 writes=129409 reply_complete=1 copy=0x100000
+t=287192 event=task_idle rc=0
+t=287234 event=send_out result=0
+t=287238 event=race_return result=0
+t=289352 event=kqueue_fallback reply_complete=0 layout_known=1
+t=290354 event=kqueue_return events=1 flags=0x0 result=0
+t=290408 event=msgbuf_run_done result=0
+t=290410 event=run_install_return result=0 installed=1
+t=290411 event=manager_resume_done result=0
+t=290418 event=resume_workers_begin mounts=1
+t=290421 event=resume_workers_done failed=0
+t=290423 event=gate_complete request=0x1 ready=1 state_seen_gate_closed=0
+t=537526 event=state state=100 working=0 pattern=0x100000064 validation=0 await=0
+t=51378 event=power_monitor_start fw=0x14420001
+t=51385 event=state state=1000 working=1 pattern=0x1000003e8 validation=1 await=0
+t=51386 event=resume_call state=1000 validation=1 await=0 gate_closed=1
+t=51387 event=manager_resume_enter reuse=0 mounts=0 requested=0x0 await=0 early_armed=0 early_failed=0
+t=51389 event=restore_ready_enter reuse=0 installed=0 reboot_required=0
+t=51391 event=run_install_call reuse=0
+t=51392 event=install_begin fw=0x14420001 reboot_required=0
+t=51393 event=msgbuf_enter fw=0x14420000 target=1
+t=51395 event=msgbuf_transport_init_begin
+t=52259 event=msgbuf_transport_init_done
+t=52260 event=msgbuf_backend_ready
+t=52833 event=race_begin target=0x88002e30 cmd=0x78000751 copy=0xc0000
+t=52835 event=send_prepared seq=5 command=0x20303005 copy=0xc0000
+t=53598 event=header_seen consumed=1 consumed_ms=759 writes=95985 reply_complete=1 copy=0xc0000
+t=53713 event=task_idle rc=0
+t=53755 event=send_out result=0
+t=53759 event=race_return result=0
+t=54912 event=race_begin target=0x88002e38 cmd=0x780007d1 copy=0xc0000
+t=54914 event=send_prepared seq=8 command=0x20303008 copy=0xc0000
+t=55817 event=header_seen consumed=1 consumed_ms=900 writes=112193 reply_complete=1 copy=0xc0000
+t=55938 event=task_idle rc=0
+t=55981 event=send_out result=0
+t=55984 event=race_return result=0
+t=56970 event=race_begin target=0x88002e50 cmd=0x88000751 copy=0xc0000
+t=56973 event=send_prepared seq=10 command=0x2030300a copy=0xc0000
+t=57945 event=header_seen consumed=1 consumed_ms=968 writes=120497 reply_complete=1 copy=0xc0000
+t=58064 event=task_idle rc=0
+t=58106 event=send_out result=0
+t=58110 event=race_return result=0
+t=59102 event=race_begin target=0x7981f2a0 cmd=0x79200c00 copy=0xc0000
+t=59103 event=send_prepared seq=12 command=0x2030300c copy=0xc0000
+t=60078 event=header_seen consumed=1 consumed_ms=968 writes=121729 reply_complete=1 copy=0xc0000
+t=60199 event=task_idle rc=0
+t=60242 event=send_out result=0
+t=60245 event=race_return result=0
+t=62833 event=kqueue_fallback reply_complete=0 layout_known=1
+t=63834 event=kqueue_return events=1 flags=0x0 result=0
+t=63889 event=msgbuf_run_done result=0
+t=63890 event=run_install_return result=0 installed=1
+t=63892 event=manager_resume_done result=0
+t=63898 event=resume_workers_begin mounts=0
+t=63899 event=resume_workers_done failed=0
+t=110580 event=state state=500 working=1 pattern=0x1000001f4 validation=0 await=0
+t=120621 event=state state=300 working=0 pattern=0x10000012c validation=0 await=0
+t=121234 event=gate_complete request=0x20 ready=1 state_seen_gate_closed=1
+t=155580 event=state state=1000 working=1 pattern=0x3000003e8 validation=1 await=1
+t=155690 event=resume_call state=1000 validation=1 await=0 gate_closed=1
+t=155698 event=manager_resume_enter reuse=0 mounts=1 requested=0x1 await=0 early_armed=0 early_failed=0
+t=158015 event=restore_ready_enter reuse=0 installed=0 reboot_required=0
+t=158016 event=run_install_call reuse=0
+t=158018 event=install_begin fw=0x14420001 reboot_required=0
+t=158019 event=msgbuf_enter fw=0x14420000 target=1
+t=158020 event=msgbuf_transport_init_begin
+t=158894 event=msgbuf_transport_init_done
+t=158895 event=msgbuf_backend_ready
+t=159468 event=race_begin target=0x88002e30 cmd=0x78000751 copy=0xc0000
+t=159469 event=send_prepared seq=6 command=0x20303006 copy=0xc0000
+t=160233 event=header_seen consumed=1 consumed_ms=760 writes=96433 reply_complete=1 copy=0xc0000
+t=160364 event=task_idle rc=0
+t=160406 event=send_out result=0
+t=160410 event=race_return result=0
+t=161555 event=race_begin target=0x88002e38 cmd=0x780007d1 copy=0xc0000
+t=161557 event=send_prepared seq=9 command=0x20303009 copy=0xc0000
+t=162529 event=header_seen consumed=1 consumed_ms=968 writes=122865 reply_complete=1 copy=0xc0000
+t=162648 event=task_idle rc=0
+t=162691 event=send_out result=0
+t=162694 event=race_return result=0
+t=163684 event=race_begin target=0x88002e50 cmd=0x88000751 copy=0xc0000
+t=163686 event=send_prepared seq=11 command=0x2030300b copy=0xc0000
+t=164659 event=header_seen consumed=1 consumed_ms=969 writes=122945 reply_complete=1 copy=0xc0000
+t=164777 event=task_idle rc=0
+t=164819 event=send_out result=0
+t=164823 event=race_return result=0
+t=165813 event=race_begin target=0x7981f2a0 cmd=0x79200c00 copy=0xc0000
+t=165814 event=send_prepared seq=13 command=0x2030300d copy=0xc0000
+t=166788 event=header_seen consumed=1 consumed_ms=970 writes=123361 reply_complete=1 copy=0xc0000
+t=166907 event=task_idle rc=0
+t=166950 event=send_out result=0
+t=166953 event=race_return result=0
+t=169540 event=kqueue_fallback reply_complete=0 layout_known=1
+t=170542 event=kqueue_return events=1 flags=0x0 result=0
+t=170596 event=msgbuf_run_done result=0
+t=170597 event=run_install_return result=0 installed=1
+t=170599 event=manager_resume_done result=0
+t=170605 event=resume_workers_begin mounts=1
+t=170609 event=resume_workers_done failed=0
+t=170611 event=gate_complete request=0x1 ready=1 state_seen_gate_closed=0
+t=222341 event=state state=500 working=1 pattern=0x1000001f4 validation=0 await=0
+t=232453 event=state state=300 working=0 pattern=0x10000012c validation=0 await=0
+t=233059 event=gate_complete request=0x20 ready=1 state_seen_gate_closed=1
+t=261575 event=state state=1000 working=1 pattern=0x3000003e8 validation=1 await=1
+t=261686 event=resume_call state=1000 validation=1 await=0 gate_closed=1
+t=261687 event=manager_resume_enter reuse=0 mounts=1 requested=0x1 await=0 early_armed=0 early_failed=0
+t=264507 event=restore_ready_enter reuse=0 installed=0 reboot_required=0
+t=264508 event=run_install_call reuse=0
+t=264509 event=install_begin fw=0x14420001 reboot_required=0
+t=264511 event=msgbuf_enter fw=0x14420000 target=1
+t=264512 event=msgbuf_transport_init_begin
+t=265387 event=msgbuf_transport_init_done
+t=265388 event=msgbuf_backend_ready
+t=265963 event=race_begin target=0x88002e30 cmd=0x78000751 copy=0xc0000
+t=265965 event=send_prepared seq=6 command=0x20303006 copy=0xc0000
+t=266729 event=header_seen consumed=1 consumed_ms=761 writes=96737 reply_complete=1 copy=0xc0000
+t=266849 event=task_idle rc=0
+t=266891 event=send_out result=0
+t=266894 event=race_return result=0
+t=268048 event=race_begin target=0x88002e38 cmd=0x780007d1 copy=0xc0000
+t=268050 event=send_prepared seq=9 command=0x20303009 copy=0xc0000
+t=268819 event=header_seen consumed=1 consumed_ms=761 writes=96801 reply_complete=1 copy=0xc0000
+t=268936 event=task_idle rc=0
+t=268978 event=send_out result=0
+t=268982 event=race_return result=0
+t=269972 event=race_begin target=0x88002e50 cmd=0x88000751 copy=0xc0000
+t=269974 event=send_prepared seq=11 command=0x2030300b copy=0xc0000
+t=270738 event=header_seen consumed=1 consumed_ms=761 writes=96817 reply_complete=1 copy=0xc0000
+t=270857 event=task_idle rc=0
+t=270899 event=send_out result=0
+t=270903 event=race_return result=0
+t=271897 event=race_begin target=0x7981f2a0 cmd=0x79200c00 copy=0xc0000
+t=271898 event=send_prepared seq=13 command=0x2030300d copy=0xc0000
+t=272662 event=header_seen consumed=1 consumed_ms=760 writes=96881 reply_complete=1 copy=0xc0000
+t=272780 event=task_idle rc=0
+t=272823 event=send_out result=0
+t=272826 event=race_return result=0
+t=274937 event=kqueue_fallback reply_complete=0 layout_known=1
+t=275938 event=kqueue_return events=1 flags=0x0 result=0
+t=275993 event=msgbuf_run_done result=0
+t=275994 event=run_install_return result=0 installed=1
+t=275996 event=manager_resume_done result=0
+t=276002 event=resume_workers_begin mounts=1
+t=276006 event=resume_workers_done failed=0
+t=276007 event=gate_complete request=0x1 ready=1 state_seen_gate_closed=0

@@ -24,37 +24,41 @@
 ---
 
 > [!NOTE]
-> **Zha0yuE fork —— 14.xx alias FPKG 安装保守加速（实验性发布）**
+> **Zha0yuE fork —— 14.xx alias FPKG 安装加速 E2（实验性发布）**
 >
-> 本分支基于上游 PR #108（`21699f1`），为 14.20–14.42 的 alias FPKG
-> 安装路径增加了两个可独立审查的保守补丁。在一台零售 PS5 14.42 上实测，
-> 冷启动首次安装从 **22.162 秒降至 17.129 秒**（缩短 5.033 秒，约
-> **22.7%**）；按共同的持久化 P3 口径，带游戏唤醒恢复从 **26.51 秒降至
-> 约 18.16 秒**。四处竞争均首次通过，worker 报告 `status=0`、
-> `verified=74`、`publications=4`。
+> 本分支基于上游 PR #108（`21699f1`）以及本 fork 的 Opt1/Opt2，最终 E2
+> 将 14.20–14.42 alias race 的 A53 复制窗口验证为 **768 KiB（`0xC0000`）**。
+> 在一台零售 PS5 14.42 上，无诊断开销的最终版冷启动首次安装从原版
+> **22.162 秒降至 13.551 秒**（缩短 **8.611 秒，约 38.85%**，吞吐为原版
+> 1.635 倍）。最终版带游戏唤醒从 `state=1000` 到 `request=0x1 confirmed`
+> 为 **11.908 秒**；同功能的带诊断版另通过两次冷启动和连续两次 S3 唤醒。
+> 四处 race 全部首次通过，worker 报告 `status=0`、`verified=74`、
+> `publications=4`。512 KiB 虽能冷启动，但反复导致 S3 唤醒失败，已拒绝。
 >
 > 测试过的二进制附在 Release
-> [`accel-opt2-14.42`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-opt2-14.42)。
+> [`accel-e2-768k`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-e2-768k)。
 > 该 Release 是正式发布（非 pre-release）以便直接下载，但其中的加速补丁仍属
 > **实验性**：硬件验证仅覆盖一台零售 14.42，其他固件和更多主机的冷启动、
 > 多次休眠唤醒稳定性仍需继续验证。使用前请保留可恢复的备份与启动方案。
 > 具体改动、安全边界、实测证据与致谢见
-> [`docs/ACCELERATION_14XX.md`](docs/ACCELERATION_14XX.md)。
+> [`docs/ACCELERATION_E2_768K.md`](docs/ACCELERATION_E2_768K.md)。
 
 > [!NOTE]
-> **Zha0yuE fork — conservative 14.xx alias installation acceleration (experimental).**
+> **Zha0yuE fork — 14.xx alias installation acceleration E2 (experimental).**
 >
-> This fork builds on upstream PR #108 (`21699f1`) and adds two independently
-> reviewable patches for the 14.20–14.42 alias FPKG path. On one retail PS5
-> running 14.42, cold FPKG installation dropped from **22.162 s to 17.129 s**
-> (-5.033 s, -22.7%). The same comparison measured wake recovery at a common
-> persistent-P3 endpoint dropping from **26.51 s to about 18.16 s**. All four
-> races passed on their first attempt and the worker reported `status=0`,
-> `verified=74`, `publications=4`.
+> This fork builds on upstream PR #108 (`21699f1`) plus its Opt1/Opt2 patches.
+> E2 validates a **768 KiB (`0xC0000`)** A53 copy window for the 14.20–14.42
+> alias race. On one retail PS5 14.42, the clean final build reduced cold
+> installation from **22.162 s to 13.551 s** (-8.611 s, -38.85%; 1.635x
+> original throughput). Its game wake cycle took **11.908 s** from state=1000
+> to `request=0x1 confirmed`; the functionally identical diagnostic build
+> also passed two cold boots and two consecutive S3 wakes. All four races
+> passed first-attempt and the worker reported `status=0`, `verified=74`,
+> `publications=4`. 512 KiB installed but repeatedly broke S3 wake and is rejected.
 >
 > The tested binary is attached to the fork release
-> [`accel-opt2-14.42`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-opt2-14.42).
-> Read [`docs/ACCELERATION_14XX.md`](docs/ACCELERATION_14XX.md) for the exact
+> [`accel-e2-768k`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-e2-768k).
+> Read [`docs/ACCELERATION_E2_768K.md`](docs/ACCELERATION_E2_768K.md) for the exact
 > changes, measurements, safety boundaries, and credits. Hardware validation
 > covers a retail 14.42 console only; keep a recovery path before trying an
 > experimental kernel patch.
