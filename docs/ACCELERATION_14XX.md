@@ -5,7 +5,7 @@ firmware 14.42. The code lives on top of upstream PR #108, commit
 `21699f1ecd9a8ac7e02a5579195bf3cf62719436`.
 
 The tested payload is attached to the fork release
-[`accel-opt2-14.42`](https://github.com/Zha0yuE/kstuff-ng/releases/tag/accel-opt2-14.42):
+[`accel-opt2-14.42`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-opt2-14.42):
 
 | Asset | SHA-256 |
 | --- | --- |

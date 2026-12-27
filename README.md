@@ -35,7 +35,7 @@
 > `verified=74`, `publications=4`.
 >
 > The tested binary is attached to the fork release
-> [`accel-opt2-14.42`](https://github.com/Zha0yuE/kstuff-ng/releases/tag/accel-opt2-14.42).
+> [`accel-opt2-14.42`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-opt2-14.42).
 > Read [`docs/ACCELERATION_14XX.md`](docs/ACCELERATION_14XX.md) for the exact
 > changes, measurements, safety boundaries, and credits. Hardware validation
 > covers a retail 14.42 console only; keep a recovery path before trying an
