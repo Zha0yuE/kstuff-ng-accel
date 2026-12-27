@@ -23,6 +23,56 @@
 
 ---
 
+> [!NOTE]
+> **Zha0yuE fork —— 14.xx alias FPKG 安装加速 Opt4 组合版（实验性发布）**
+>
+> 本版本基于最新上游 `d89dcb2`（统一 TF/no-TF 构建，并包含 #125 删除旧缓存
+> 驱逐读取），合并 Opt1 单窗口预读、Opt2 经 Pharaoh2k 审阅修正的任务空闲
+> 轮询，以及 Opt4 用现有 landing 完成的 exec/dispatch 合并 PTE 回读。源码默认
+> 保持上游安全的 **`0x171140`** 复制窗口；本 fork Release 在零售 PS5 14.42
+> 上显式以 **`KSTUFF_ALIAS_RACE_COPY_SIZE=0xC0000`（768 KiB）** 编译。
+>
+> 14.42 实测冷启动从正式 Opt4 的 **12.574 秒降至 9.488 秒**（快 3.086 秒，
+> 约 24.54%），比审阅默认版 `0x171140` 的 11.253 秒再快 1.765 秒（15.68%）。
+> 首次带游戏 S3 唤醒从 `state=1000` 到 `request=0x1 confirmed` 为 **5.829 秒**，
+> 冷启动与唤醒所有 race 均首次通过，`copy=0xc0000`，无 retry 或传输错误；第二次
+> 连续唤醒后 kstuff 与游戏 PID 均未变化，确认未崩溃、未重启且游戏保持运行。
+>
+> 二进制附在 Release
+> [`accel-opt4-combo-768k`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-opt4-combo-768k)。
+> 该 Release 使用正式发布状态便于直接下载，但补丁仍属**实验性**：768 KiB 仅在
+> 一台零售 14.42 上验证，512 KiB 会破坏 S3 唤醒且已拒绝；其他固件和更多冷启动/
+> 唤醒压力测试仍需继续验证。上游 PR #117 保持 `0x171140` 安全默认，请保留原
+> Opt4 备份和恢复手段。详见
+> [`docs/ACCELERATION_OPT4_COMBO.md`](docs/ACCELERATION_OPT4_COMBO.md)。
+
+> [!NOTE]
+> **Zha0yuE fork — Opt4 combo acceleration for 14.xx alias FPKG install (experimental).**
+>
+> This release builds on current upstream `d89dcb2` (unified TF/no-TF build,
+> including #125's removal of the obsolete cache-eviction read) and combines
+> Opt1's single stock pre-race window, review-corrected settled-task polling,
+> and Opt4's merged exec/dispatch PTE readback using the existing landing. The
+> source keeps upstream's safe **`0x171140`** default; this fork release is
+> explicitly compiled for the tested retail PS5 14.42 with
+> **`KSTUFF_ALIAS_RACE_COPY_SIZE=0xC0000` (768 KiB)**.
+>
+> Measured cold install is **9.488 s**, versus **12.574 s** for the formal Opt4
+> release (-3.086 s, about -24.54%) and **11.253 s** for the reviewed
+> upstream-default build (-1.765 s, -15.68%). The first game S3 wake took
+> **5.829 s** from `state=1000` to `request=0x1 confirmed`; all cold and wake
+> races passed first-attempt with `copy=0xc0000`, without retry or transport
+> error. After a second consecutive wake, kstuff and game PIDs were unchanged,
+> confirming no crash, reboot, or game termination.
+>
+> The binary is attached to
+> [`accel-opt4-combo-768k`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-opt4-combo-768k).
+> The normal release flag is for direct download; the patch remains
+> **experimental**. The 768 KiB window is validated on one retail 14.42 only;
+> 512 KiB repeatedly broke S3 wake and is rejected. Upstream PR #117 retains
+> the safe `0x171140` default. Keep the original Opt4 backup and a recovery
+> path. See [`docs/ACCELERATION_OPT4_COMBO.md`](docs/ACCELERATION_OPT4_COMBO.md).
+
 **[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)** is the next-generation PlayStation 5 kstuff payload, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for published builds and release notes.
 
 ## What it does
