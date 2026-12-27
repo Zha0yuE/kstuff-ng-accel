@@ -1,0 +1,38 @@
+2026-12-27T17:09:00.545+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=0ms (+0ms) start
+2026-12-27T17:09:00.685+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=106ms (+106ms) kernel allocator warm
+2026-12-27T17:09:00.686+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=127ms (+21ms) kernel tables ready
+2026-12-27T17:09:00.728+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=172ms (+45ms) per-cpu images built
+2026-12-27T17:09:00.778+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=212ms (+40ms) kernel hooks live
+2026-12-27T17:09:00.944+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=347ms (+135ms) shellcore patched
+2026-12-27T17:09:00.990+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=429ms (+82ms) core_main returned
+2026-12-27T17:09:01.042+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=476ms (+47ms) load complete
+2026-12-27T17:09:01.043+08:00 <118>[kstuff.elf] kstuff-ng: fpkg: Installing FPKG patch. Please wait...
+2026-12-27T17:09:02.064+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=1520ms (+1044ms) a53 mailbox probe ready
+2026-12-27T17:09:02.157+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=1559ms (+39ms) a53 mailbox probe finished
+2026-12-27T17:09:02.616+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=2068ms (+509ms) a53 alias reply seen
+2026-12-27T17:09:03.266+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=2721ms (+653ms) a53 alias reply seen
+2026-12-27T17:09:03.924+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=3377ms (+656ms) a53 alias reply seen
+2026-12-27T17:09:04.571+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=4027ms (+650ms) a53 alias reply seen
+2026-12-27T17:09:05.140+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=4591ms (+564ms) a53 alias reply seen
+2026-12-27T17:09:05.340+08:00 <118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 race writable test L2[0x1C8] -> 0x78000751
+2026-12-27T17:09:07.203+08:00 <118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 race: builder word consumed=1 after 1860 ms and 230993 writes, limit 8000 ms
+2026-12-27T17:09:08.247+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=7657ms (+3066ms) a53 alias race finished
+2026-12-27T17:09:08.707+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=8156ms (+499ms) a53 alias reply seen
+2026-12-27T17:09:08.873+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=8319ms (+163ms) a53 alias reply seen
+2026-12-27T17:09:09.034+08:00 <118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 writable alias verified, race R-X L2[0x1C9]
+2026-12-27T17:09:10.897+08:00 <118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 race: builder word consumed=1 after 1861 ms and 229809 writes, limit 8000 ms
+2026-12-27T17:09:11.950+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=11388ms (+3069ms) a53 alias race finished
+2026-12-27T17:09:12.432+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=11887ms (+499ms) a53 alias reply seen
+2026-12-27T17:09:14.447+08:00 <118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 race: builder word consumed=1 after 1860 ms and 230769 writes, limit 8000 ms
+2026-12-27T17:09:15.503+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=14945ms (+3058ms) a53 alias race finished
+2026-12-27T17:09:15.991+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=15444ms (+499ms) a53 alias reply seen
+2026-12-27T17:09:18.013+08:00 <118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 race: builder word consumed=1 after 1859 ms and 231409 writes, limit 8000 ms
+2026-12-27T17:09:19.110+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=18508ms (+3064ms) a53 alias race finished
+2026-12-27T17:09:20.925+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=20374ms (+1866ms) a53 alias reply seen
+2026-12-27T17:09:21.481+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=20937ms (+563ms) a53 alias reply seen
+2026-12-27T17:09:21.655+08:00 <118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 invoke worker via 79200c00/28
+2026-12-27T17:09:22.742+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=22146ms (+1209ms) a53 alias worker finished
+2026-12-27T17:09:22.742+08:00 <118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 worker nonce=1437e78e3d97afe0 marker=0xc0de0001 status=0 index=74 verified=74 publications=4
+2026-12-27T17:09:22.742+08:00 <118>[kstuff.elf] kstuff-ng: fpkg: FPKG patch installed successfully.
+2026-12-27T17:09:22.742+08:00 <118>[kstuff.elf] kstuff-ng: fpkg-resume: manager: validation end rc=0
+2026-12-27T17:09:22.743+08:00 <118>[kstuff.elf] kstuff-ng: LOAD t=22162ms (+16ms) fpkg validation end

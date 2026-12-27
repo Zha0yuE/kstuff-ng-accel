@@ -23,6 +23,24 @@
 
 ---
 
+> [!NOTE]
+> **Zha0yuE fork — conservative 14.xx alias installation acceleration (experimental).**
+>
+> This fork builds on upstream PR #108 (`21699f1`) and adds two independently
+> reviewable patches for the 14.20–14.42 alias FPKG path. On one retail PS5
+> running 14.42, cold FPKG installation dropped from **22.162 s to 17.129 s**
+> (-5.033 s, -22.7%). The same comparison measured wake recovery at a common
+> persistent-P3 endpoint dropping from **26.51 s to about 18.16 s**. All four
+> races passed on their first attempt and the worker reported `status=0`,
+> `verified=74`, `publications=4`.
+>
+> The tested binary is attached to the fork release
+> [`accel-opt2-14.42`](https://github.com/Zha0yuE/kstuff-ng/releases/tag/accel-opt2-14.42).
+> Read [`docs/ACCELERATION_14XX.md`](docs/ACCELERATION_14XX.md) for the exact
+> changes, measurements, safety boundaries, and credits. Hardware validation
+> covers a retail 14.42 console only; keep a recovery path before trying an
+> experimental kernel patch.
+
 **[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)** is the next-generation PlayStation 5 kstuff payload, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for published builds and release notes.
 
 ## What it does
@@ -226,6 +244,29 @@ The NG release credits **[EchoStretch](https://github.com/EchoStretch)** for the
 Thanks also to **[Mart](https://github.com/mja00)**, **[ArkSama](https://github.com/ArkSama)**, **[zecoxao](https://github.com/zecoxao)**, **[flatz](https://github.com/flatz)**, **[idlesauce](https://github.com/idlesauce)**, **[buzzer-re](https://github.com/buzzer-re)**, **[Al-Azif](https://github.com/Al-Azif)**, **[Pharaoh2k](https://github.com/Pharaoh2k)**, and everyone who has contributed code, testing, and fixes. See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for contribution details.
 
 Related work: [kstuff-lite](https://github.com/EchoStretch/kstuff-lite). Crypto dependencies: [BearSSL](https://www.bearssl.org/) and [Intel ISA-L Crypto](https://github.com/intel/isa-l_crypto).
+
+### Credits for this fork's acceleration work
+
+- **EchoStretch/kstuff-ng** is the upstream project. This fork's patches are
+  based on upstream `main` at `21699f1`, the merge of **PR #108** by
+  **[Mart / mja00](https://github.com/mja00)**. PR #108 introduced DMA reply
+  polling, early race completion on the reply header, and the settled-task
+  check reused by the second patch here.
+- **[Ace-Fan/kstuff-ng-14.40-accel](https://github.com/Ace-Fan/kstuff-ng-14.40-accel)**
+  and its upstream
+  **[Fenix46/kstuff-ng-14.xx](https://github.com/Fenix46/kstuff-ng-14.xx)**
+  were reviewed as independent experimental acceleration work. They motivated
+  the conservative look at redundant A53 reads and delayed waits. No code from
+  those repositories is included in these two patches; in particular this fork
+  does not use their shorter race window, shortened grace period, skipped
+  verification, or elfldr-hold behavior.
+- **AI collaboration:** the fork owner directed this work using **DeepSeek
+  together with OpenAI Codex**. Codex assisted with code review, patch
+  implementation, the pinned cross-build, PS5 test orchestration, log analysis,
+  and documentation; DeepSeek was used alongside Codex for analysis and review.
+  Final design choices and hardware testing were coordinated by the owner of
+  this fork. See [`docs/ACCELERATION_14XX.md`](docs/ACCELERATION_14XX.md) for
+  the full attribution and evidence.
 
 ## License
 

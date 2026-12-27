@@ -1,0 +1,35 @@
+<118>[kstuff.elf] kstuff-ng: LOAD t=0ms (+0ms) start
+<118>[kstuff.elf] kstuff-ng: DIAG fwver=0x1442; entering CFI/int3-hook setup
+<118>[kstuff.elf] kstuff-ng: LOAD t=106ms (+106ms) kernel allocator warm
+<118>[kstuff.elf] kstuff-ng: LOAD t=126ms (+20ms) kernel tables ready
+<118>[kstuff.elf] kstuff-ng: LOAD t=171ms (+45ms) per-cpu images built
+<118>[kstuff.elf] kstuff-ng: LOAD t=211ms (+40ms) kernel hooks live
+<118>[kstuff.elf] kstuff-ng: LOAD t=346ms (+135ms) shellcore patched
+<118>[kstuff.elf] kstuff-ng: LOAD t=423ms (+77ms) core_main returned
+<118>[kstuff.elf] kstuff-ng: LOAD t=467ms (+44ms) load complete
+<118>[kstuff.elf] kstuff-ng: fpkg: Installing FPKG patch. Please wait...
+<118>[kstuff.elf] kstuff-ng: LOAD t=1508ms (+1041ms) a53 mailbox probe ready
+<118>[kstuff.elf] kstuff-ng: LOAD t=1547ms (+39ms) a53 mailbox probe finished
+<118>[kstuff.elf] kstuff-ng: LOAD t=2055ms (+508ms) a53 alias reply seen
+<118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 race writable test L2[0x1C8] -> 0x78000751
+<118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 race: builder word consumed=1 after 1864 ms and 231905 writes, limit 8000 ms
+<118>[kstuff.elf] kstuff-ng: LOAD t=5126ms (+3071ms) a53 alias race finished
+<118>[kstuff.elf] kstuff-ng: LOAD t=5626ms (+500ms) a53 alias reply seen
+<118>[kstuff.elf] kstuff-ng: LOAD t=5788ms (+162ms) a53 alias reply seen
+<118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 writable alias verified, race R-X L2[0x1C9]
+<118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 race: builder word consumed=1 after 1863 ms and 231153 writes, limit 8000 ms
+<118>[kstuff.elf] kstuff-ng: LOAD t=8859ms (+3071ms) a53 alias race finished
+<118>[kstuff.elf] kstuff-ng: LOAD t=9359ms (+500ms) a53 alias reply seen
+<118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 race: builder word consumed=1 after 1864 ms and 232241 writes, limit 8000 ms
+<118>[kstuff.elf] kstuff-ng: LOAD t=12426ms (+3067ms) a53 alias race finished
+<118>[kstuff.elf] kstuff-ng: LOAD t=12927ms (+501ms) a53 alias reply seen
+<118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 race: builder word consumed=1 after 1864 ms and 232529 writes, limit 8000 ms
+<118>[kstuff.elf] kstuff-ng: LOAD t=15991ms (+3064ms) a53 alias race finished
+<118>[kstuff.elf] kstuff-ng: LOAD t=17859ms (+1868ms) a53 alias reply seen
+<118>[kstuff.elf] kstuff-ng: LOAD t=18422ms (+563ms) a53 alias reply seen
+<118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 invoke worker via 79200c00/28
+<118>[kstuff.elf] kstuff-ng: LOAD t=19634ms (+1212ms) a53 alias worker finished
+<118>[kstuff.elf] kstuff-ng: fpkg: alias-1423 worker nonce=1437e7f2dc27b754 marker=0xc0de0001 status=0 index=74 verified=74 publications=4
+<118>[kstuff.elf] kstuff-ng: fpkg: FPKG patch installed successfully.
+<118>[kstuff.elf] kstuff-ng: fpkg-resume: manager: validation end rc=0
+<118>[kstuff.elf] kstuff-ng: LOAD t=19650ms (+16ms) fpkg validation end

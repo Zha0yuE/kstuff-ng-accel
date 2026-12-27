@@ -1,0 +1,11 @@
+# Upstream #108 game rest/wake, persistent /data/kstuff_p3.log summary
+# P3 times are console monotonic seconds; host wall times are calibrated from
+# three heartbeat lines also present in the host-timestamped cold-install klog.
+P3 189.151 -> host 2026-12-27T17:10:36.233+08:00  last heartbeat before wake gap
+P3 209.105 -> host 2026-12-27T17:10:56.187+08:00  first heartbeat after wake
+P3 213.190 -> host 2026-12-27T17:11:00.272+08:00  stage p2 begins (derived)
+P3 235.596 -> host 2026-12-27T17:11:22.678+08:00  stage returns to sleep (derived)
+P3 235.613 -> host 2026-12-27T17:11:22.695+08:00  first idle heartbeat
+first wake heartbeat -> P3 idle = 26.508 s
+stage p2 interval = 22.406 s
+post-wake pldmgr process list: eboot.bin PID 88 resident, game still running
