@@ -24,43 +24,46 @@
 ---
 
 > [!NOTE]
-> **Zha0yuE fork —— 14.xx alias FPKG 安装加速 E2（实验性发布）**
+> **Zha0yuE fork —— 14.xx alias FPKG 安装加速 Opt4（实验性发布）**
 >
-> 本分支基于上游 PR #108（`21699f1`）以及本 fork 的 Opt1/Opt2，最终 E2
-> 将 14.20–14.42 alias race 的 A53 复制窗口验证为 **768 KiB（`0xC0000`）**。
-> 在一台零售 PS5 14.42 上，无诊断开销的最终版冷启动首次安装从原版
-> **22.162 秒降至 13.551 秒**（缩短 **8.611 秒，约 38.85%**，吞吐为原版
-> 1.635 倍）。最终版带游戏唤醒从 `state=1000` 到 `request=0x1 confirmed`
-> 为 **11.908 秒**；同功能的带诊断版另通过两次冷启动和连续两次 S3 唤醒。
-> 四处 race 全部首次通过，worker 报告 `status=0`、`verified=74`、
-> `publications=4`。512 KiB 虽能冷启动，但反复导致 S3 唤醒失败，已拒绝。
+> 本分支基于上游 PR #108（`21699f1`）以及 Opt1/Opt2 和 E2 的 **768 KiB
+> （`0xC0000`）** 复制窗口。Opt4 保留可写测试及全部校验，将 exec 与
+> dispatch alias 的两次独立 PTE 回读合并为一次 `0x1C478` 字节只读窗口读取。
+> 在一台零售 PS5 14.42 上，无诊断开销的冷启动首次安装从原版
+> **22.162 秒降至 12.574 秒**（缩短 **9.588 秒，约 43.26%**，吞吐为原版
+> 1.763 倍），比 E2-final 的 13.551 秒再快 **0.977 秒（7.21%）**。
+> 随后连续两次带游戏 S3 唤醒均通过，无 retry，worker 报告 `status=0`、
+> `verified=74`、`publications=4`；第二次唤醒从 `state=1000` 到
+> `request=0x1 confirmed` 为 **10.411 秒**。512 KiB 反复导致 S3 唤醒失败，
+> 已拒绝并保持 768 KiB。
 >
 > 测试过的二进制附在 Release
-> [`accel-e2-768k`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-e2-768k)。
+> [`accel-opt4-merged-pte`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-opt4-merged-pte)。
 > 该 Release 是正式发布（非 pre-release）以便直接下载，但其中的加速补丁仍属
 > **实验性**：硬件验证仅覆盖一台零售 14.42，其他固件和更多主机的冷启动、
 > 多次休眠唤醒稳定性仍需继续验证。使用前请保留可恢复的备份与启动方案。
 > 具体改动、安全边界、实测证据与致谢见
-> [`docs/ACCELERATION_E2_768K.md`](docs/ACCELERATION_E2_768K.md)。
+> [`docs/ACCELERATION_OPT4.md`](docs/ACCELERATION_OPT4.md)。
 
 > [!NOTE]
-> **Zha0yuE fork — 14.xx alias installation acceleration E2 (experimental).**
+> **Zha0yuE fork — 14.xx alias installation acceleration Opt4 (experimental).**
 >
-> This fork builds on upstream PR #108 (`21699f1`) plus its Opt1/Opt2 patches.
-> E2 validates a **768 KiB (`0xC0000`)** A53 copy window for the 14.20–14.42
-> alias race. On one retail PS5 14.42, the clean final build reduced cold
-> installation from **22.162 s to 13.551 s** (-8.611 s, -38.85%; 1.635x
-> original throughput). Its game wake cycle took **11.908 s** from state=1000
-> to `request=0x1 confirmed`; the functionally identical diagnostic build
-> also passed two cold boots and two consecutive S3 wakes. All four races
-> passed first-attempt and the worker reported `status=0`, `verified=74`,
-> `publications=4`. 512 KiB installed but repeatedly broke S3 wake and is rejected.
+> This fork builds on upstream PR #108 (`21699f1`), Opt1/Opt2, and E2's
+> validated **768 KiB (`0xC0000`)** A53 copy window. Opt4 keeps the writable
+> test and every verification intact while merging the exec and dispatch-alias
+> PTE reads into one read-only `0x1C478`-byte window. On one retail PS5 14.42,
+> the clean build reduced cold installation from **22.162 s to 12.574 s**
+> (-9.588 s, -43.26%; 1.763x original throughput), **0.977 s (7.21%)** faster
+> than E2-final's 13.551 s. Two consecutive game S3 wake cycles then passed
+> without a retry; the worker reported `status=0`, `verified=74`,
+> `publications=4`, and the second wake took **10.411 s** from `state=1000` to
+> `request=0x1 confirmed`. 512 KiB repeatedly broke S3 wake and is rejected.
 >
 > The tested binary is attached to the fork release
-> [`accel-e2-768k`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-e2-768k).
-> Read [`docs/ACCELERATION_E2_768K.md`](docs/ACCELERATION_E2_768K.md) for the exact
+> [`accel-opt4-merged-pte`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-opt4-merged-pte).
+> Read [`docs/ACCELERATION_OPT4.md`](docs/ACCELERATION_OPT4.md) for the exact
 > changes, measurements, safety boundaries, and credits. Hardware validation
-> covers a retail 14.42 console only; keep a recovery path before trying an
+> covers one retail 14.42 console only; keep a recovery path before trying an
 > experimental kernel patch.
 
 **[kstuff-ng](https://github.com/EchoStretch/kstuff-ng)** is the next-generation PlayStation 5 kstuff payload, built on **[sleirsgoevy's original kstuff](https://github.com/sleirsgoevy/ps4jb-payloads/tree/bd-jb)** in the `bd-jb` branch of `ps4jb-payloads`. See the [release history](https://github.com/EchoStretch/kstuff-ng/releases) for published builds and release notes.
