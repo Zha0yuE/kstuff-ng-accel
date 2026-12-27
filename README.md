@@ -24,6 +24,24 @@
 ---
 
 > [!NOTE]
+> **Zha0yuE fork —— 14.xx alias FPKG 安装保守加速（实验性发布）**
+>
+> 本分支基于上游 PR #108（`21699f1`），为 14.20–14.42 的 alias FPKG
+> 安装路径增加了两个可独立审查的保守补丁。在一台零售 PS5 14.42 上实测，
+> 冷启动首次安装从 **22.162 秒降至 17.129 秒**（缩短 5.033 秒，约
+> **22.7%**）；按共同的持久化 P3 口径，带游戏唤醒恢复从 **26.51 秒降至
+> 约 18.16 秒**。四处竞争均首次通过，worker 报告 `status=0`、
+> `verified=74`、`publications=4`。
+>
+> 测试过的二进制附在 Release
+> [`accel-opt2-14.42`](https://github.com/Zha0yuE/kstuff-ng-accel/releases/tag/accel-opt2-14.42)。
+> 该 Release 是正式发布（非 pre-release）以便直接下载，但其中的加速补丁仍属
+> **实验性**：硬件验证仅覆盖一台零售 14.42，其他固件和更多主机的冷启动、
+> 多次休眠唤醒稳定性仍需继续验证。使用前请保留可恢复的备份与启动方案。
+> 具体改动、安全边界、实测证据与致谢见
+> [`docs/ACCELERATION_14XX.md`](docs/ACCELERATION_14XX.md)。
+
+> [!NOTE]
 > **Zha0yuE fork — conservative 14.xx alias installation acceleration (experimental).**
 >
 > This fork builds on upstream PR #108 (`21699f1`) and adds two independently
