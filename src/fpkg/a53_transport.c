@@ -2860,6 +2860,7 @@ static int a53_transport_alias_send_1423(const void *request,
     {
         struct kevent event;
         int events = 0;
+        int reply_complete = 0;
         memset(&event, 0, sizeof(event));
         if (spin_ms) {
             /* Keep overwriting the builder word until the reply header shows
@@ -2881,12 +2882,27 @@ static int a53_transport_alias_send_1423(const void *request,
                                     &reply_size) == 0 &&
                     reply_size > ALIAS_1423_EMPTY_REPLY_SIZE) {
                     consumed = 1;
+                    reply_complete = 1;
                     consumed_ms = alias_1423_now_ms() - begin;
                     break;
                 }
             } while (alias_1423_now_ms() < end);
             klog_printf("kstuff-ng: fpkg: alias-1423 race: builder word consumed=%d after %lu ms and %u writes, limit %u ms\n",
                         consumed, (unsigned long)consumed_ms, writes, spin_ms);
+        }
+        /* The A53 writes its reply header last. Once that header is present,
+         * the raced command is complete; the delayed kqueue notification is
+         * not needed to prove anything else. Use the same settled-task check
+         * as the polled GET_MSGBUF path, falling back to the event only when
+         * the coredump task layout is not the verified one. */
+        if (reply_complete && coredump_task_layout_known()) {
+            load_stamp("a53 alias race reply complete");
+            if (wait_coredump_task_idle() != 0) {
+                klog_printf("kstuff-ng: fpkg: [!] raced coredump task did not go idle\n");
+                goto out;
+            }
+            result = 0;
+            goto out;
         }
         {
             const struct timespec timeout = {15, 0};
