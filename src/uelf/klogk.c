@@ -141,7 +141,9 @@ static int klogk_take_token(int cls)
     const unsigned shift = s_klogk_rate[cls].shift;
     const uint64_t now = uelf_rdtsc();
     uint64_t last = __atomic_load_n(&bucket->tsc, __ATOMIC_ACQUIRE);
-    uint64_t earned = !last ? burst : (now - last) >> shift;
+    /* Another CPU can stamp bucket->tsc after now was read (or differ by slight TSC skew);
+     * avoid unsigned underflow resetting tsc backwards and refilling the full burst. */
+    uint64_t earned = !last ? burst : (now > last ? (now - last) >> shift : 0);
     if(earned)
     {
         // Whoever moves the refill stamp adds the tokens; a full bucket restarts the stamp at now so idle time is not hoarded.
@@ -360,8 +362,6 @@ static void klogk_write(const struct klogk_line* line)
 
 void klogk(int cls, const char* fmt, ...)
 {
-    if(!uelf_is_no_tf())
-        return;
     if(!__atomic_load_n(&shared_area.klogk.kdata, __ATOMIC_ACQUIRE))
         return;
     const uint64_t seq = __atomic_fetch_add(&shared_area.klogk.seq, 1, __ATOMIC_RELAXED);

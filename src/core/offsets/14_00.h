@@ -3,6 +3,8 @@
 #define OFFSETS_14_00_H
 #include "../offsets.h"
 
+// 14.00 offsets; shared A53 layout verified from a53_1400.elf
+
 START_FW(1400)
 DEF(allproc, 0x28d9ea0)
 DEF(idt, 0x2f04300)
@@ -39,7 +41,7 @@ DEF(M_something, 0x153db90)
 DEF(loadSelfSegment_epilogue, -0x9af8fc)
 DEF(loadSelfSegment_watchpoint, -0x31eda4)
 DEF(loadSelfSegment_watchpoint_lr, -0x9afb47)
-DEF(decryptSelfBlock_watchpoint_lr, -0x9af7de)
+DEF(decryptSelfBlock_watchpoint_lr, -0x9af7d5)
 DEF(decryptSelfBlock_epilogue, -0x9af764)
 DEF(decryptMultipleSelfBlocks_watchpoint_lr, -0x9af0d9)
 DEF(decryptMultipleSelfBlocks_epilogue, -0x9af033)

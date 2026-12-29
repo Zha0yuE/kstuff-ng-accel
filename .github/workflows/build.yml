@@ -2,7 +2,7 @@ name: Build and release
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
   release:
     types: [published]
@@ -28,16 +28,19 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential binutils clang-18 lld-18 llvm-18 nasm yasm unzip
 
-      - name: Build pinned PS5 Payload SDK
+      - name: Build PS5 Payload SDK from source
         env:
           SDK_REPO: https://github.com/ps5-payload-dev/sdk.git
-          # Release v0.50 has no 14.23 case in crt/kernel.c, so payloads linked against it die before main() there.
+          # The latest SDK release (v0.50, 2026-11-19) predates 14.23 support,
+          # which landed on master in 6dfb63e (2026-11-29). Build a pinned commit
+          # that includes the 14.23+ offsets; bump together with the SDK.
           SDK_COMMIT: dfcd88c5b30c6afd60a8ee771e46fef23e6a6aa0
         run: |
-          # The SDK build looks for unversioned llvm-config/llvm-ar.
+          # Ubuntu's LLVM 18 package installs llvm-config/llvm-ar here.
           export PATH="/usr/lib/llvm-18/bin:$PATH"
           git clone "$SDK_REPO" "$RUNNER_TEMP/sdk-src"
-          git -C "$RUNNER_TEMP/sdk-src" checkout --detach "$SDK_COMMIT"
+          git -C "$RUNNER_TEMP/sdk-src" checkout "$SDK_COMMIT"
+          test "$(git -C "$RUNNER_TEMP/sdk-src" rev-parse HEAD)" = "$SDK_COMMIT"
           make -C "$RUNNER_TEMP/sdk-src" \
             DESTDIR="$RUNNER_TEMP/ps5-payload-sdk" -j"$(nproc)" install
           test -f "$RUNNER_TEMP/ps5-payload-sdk/toolchain/prospero.mk"
@@ -66,23 +69,14 @@ jobs:
           test -f module/BearSSL/src/ssl/ssl_engine.c
           test -f module/isa-l_crypto/include/isa-l_crypto/aes_xts.h
 
-      - name: Verify observability build
-        run: |
-          make clean
-          make -j"$(nproc)" KSTUFF_OBS=1
-          test -s src/kelf && test -s src/kelf_notf
-          test -s kstuff.elf
-          readelf -h kstuff.elf | grep -q 'ELF64'
+      - name: Build payload
+        run: make -j"$(nproc)"
 
-      # Single unified payload covering <=13.60 (TF) and 14.xx (no-TF) via runtime firmware gating.
-      - name: Build and package payload
+      - name: Package payload
         run: |
-          mkdir -p dist
-          make clean
-          make -j"$(nproc)" KSTUFF_OBS=0
-          test -s src/kelf && test -s src/kelf_notf
           test -s kstuff.elf
           readelf -h kstuff.elf | grep -q 'ELF64'
+          mkdir -p dist
           cp kstuff.elf dist/kstuff.elf
           (cd dist && sha256sum kstuff.elf > kstuff.elf.sha256)
 
@@ -90,7 +84,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: kstuff-elf
-          path: dist/
+          path: |
+            dist/kstuff.elf
+            dist/kstuff.elf.sha256
           if-no-files-found: error
           retention-days: 14
 
@@ -110,9 +106,60 @@ jobs:
       - name: Verify downloaded payload
         run: cd dist && sha256sum --check kstuff.elf.sha256
 
-      - name: Attach payloads to release
+      - name: Generate Payload Manager repo.json
+        env:
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+          PUBLISHED_AT: ${{ github.event.release.published_at }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, re, sys
+
+          repo = os.environ["GH_REPO"]
+          tag = os.environ["TAG"]
+          published_at = os.environ.get("PUBLISHED_AT", "")
+
+          with open("dist/kstuff.elf.sha256", "r", encoding="utf-8") as f:
+              checksum = f.read().strip().split()[0].lower()
+
+          if not re.fullmatch(r"[0-9a-f]{64}", checksum):
+              sys.exit(f"Invalid SHA-256 checksum: {checksum!r}")
+
+          if re.match(r"^\d{4}-\d{2}-\d{2}", published_at):
+              last_update = published_at[:10]
+          else:
+              last_update = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+
+          manifest = {
+              "name": "ElKerninoStuff (kstuff-ng 14.xx)",
+              "icons_url": f"https://raw.githubusercontent.com/{repo}/main/.github/assets/icons.json",
+              "payloads": [
+                  {
+                      "id": "elkerninostuff",
+                      "name": "ElKerninoStuff (kstuff-ng 14.xx)",
+                      "filename": "kstuff.elf",
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/kstuff.elf",
+                      "description": "PS5 14.00-14.42 no-TF continuation of kstuff-ng (FPKG, FSELF, integrated rest-mode handling).",
+                      "version": tag,
+                      "last_update": last_update,
+                      "category": "Kernel Exploit",
+                      "checksum": checksum,
+                      "author": "Fenix46",
+                      "icon_key": "elkerninostuff",
+                      "details_url": f"https://raw.githubusercontent.com/{repo}/main/README.md",
+                      "source": f"https://github.com/{repo}/releases",
+                  }
+              ],
+          }
+
+          with open("dist/repo.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+
+      - name: Attach payload to release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$TAG" dist/* --clobber
+        run: gh release upload "$TAG" dist/kstuff.elf dist/kstuff.elf.sha256 dist/repo.json --clobber

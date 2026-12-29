@@ -16,6 +16,7 @@
 #include "npdrm.h"
 #include "shared_area.h"
 #include "fpkg_resume_worker.h"
+#include "klogk.h"
 
 int have_error_code;
 int intno;
@@ -34,6 +35,7 @@ extern char int3_handler[];
 extern char int13_handler[];
 #ifndef FREEBSD
 extern char sceSblServiceMailbox[];
+extern char sceSblServiceCryptAsync[];
 extern char sceSblServiceCryptAsync_deref_singleton[];
 extern char sceSblAuthMgrSmIsLoadable2[];
 extern char loadSelfSegment_watchpoint[];
@@ -41,110 +43,6 @@ extern char loadSelfSegment_epilogue[];
 extern char decryptSelfBlock_epilogue[];
 extern char decryptMultipleSelfBlocks_epilogue[];
 extern char mprotect_fix_start[];
-#endif
-
-#ifndef FREEBSD
-static void widen_mprotect_max_prot(uint64_t* regs)
-{
-    if(!uelf_is_no_tf())
-        return;
-
-    uint64_t td = regs[RDI];
-    uint64_t proc;
-    uint64_t uap[3];
-
-    // sy_call(td, uap) receives unpacked syscall arguments in rsi for direct
-    // mprotect, indirect syscall/__syscall, and KEKCALL_REMOTE_SYSCALL alike.
-    if(copy_u64_from_kernel(&proc, td + td_proc) || !proc
-    || copy_from_kernel(uap, regs[RSI], sizeof(uap)))
-        return;
-
-    uint64_t addr = uap[0];
-    uint64_t len = uap[1];
-    uint64_t prot = uap[2];
-
-    if(!len || addr + len < addr)
-        return;
-
-    // PROT_NONE can never exceed max_protection, so the kernel's check cannot
-    // fail; skip the walk instead of ORing READ into every covered entry.
-    if((prot & 7) == 0)
-        return;
-
-    // The 14.x kernel rejects adding exec (or write) when the vmem entry's
-    // max_protection does not allow it, so widen max_protection first and let
-    // the stock mprotect update the page tables.
-    uint64_t vmspace, entry;
-    if(copy_u64_from_kernel(&vmspace, proc + 0x200) || !vmspace
-    || copy_u64_from_kernel(&entry, vmspace + 0x1d0) || !entry)
-        return;
-
-    // READ is always included (| 1): the core helper widens for kstuff's own RX
-    // remote calls, and an exec-only request still needs READ on PS5 text pages.
-    const uint16_t want = (uint16_t)((prot & 7) | 1);
-    // Lock-free walk of a live map: bound both the descent and the forward walk
-    // so a tree transiently cyclic under a concurrent splay rotation (Wine/HEN
-    // remapping) costs at most a few thousand page walks, not ~200k, in-trap.
-    int found = 0;
-    for(int depth = 0; entry && depth < 4096; depth++)
-    {
-        uint64_t start, end;
-        if(copy_u64_from_kernel(&start, entry + 0x20)
-        || copy_u64_from_kernel(&end, entry + 0x28))
-            return;
-        if(addr < start)
-        {
-            if(copy_u64_from_kernel(&entry, entry + 0x10))
-                return;
-        }
-        else if(addr >= end)
-        {
-            if(copy_u64_from_kernel(&entry, entry + 0x18))
-                return;
-        }
-        else
-        {
-            found = 1;
-            break;
-        }
-    }
-    if(!found)
-        return;
-
-    // vm_map entries are linked in address order.
-    // The walk follows entry+0x08 through a live, lock-free map, so re-validate
-    // each node before writing max_protection: a torn/stale `next` caught mid
-    // splay-rotation can land on a mapped-but-unrelated kernel allocation, and
-    // a blind 2-byte write there corrupts it -> later panic. Only widen a node
-    // that is internally consistent (start < end), genuinely overlaps the
-    // target range (start < addr+len && end > addr), and advances the walk
-    // forward (start strictly increasing); anything else stops the walk. Every
-    // node of a well-formed address-ordered chain passes, so the RX-widen
-    // behavior is unchanged.
-    uint64_t prev_start = 0;
-    int walked = 0;
-    for(int count = 0; entry && count < 4096; count++)
-    {
-        uint64_t start, end, next;
-        uint16_t max_prot;
-        if(copy_u64_from_kernel(&start, entry + 0x20)
-        || copy_u64_from_kernel(&end, entry + 0x28))
-            return;
-        if(start >= addr + len)
-            break;
-        if(start >= end || end <= addr || (walked && start <= prev_start))
-            break;
-        if(copy_u64_from_kernel(&next, entry + 0x08)
-        || copy_u16_from_kernel(&max_prot, entry + 0x66))
-            return;
-        if(max_prot && (max_prot & want) != want
-        && copy_u16_to_kernel(entry + 0x66, (uint16_t)(max_prot | want)))
-            return;
-        prev_start = start;
-        walked = 1;
-        entry = next;
-    }
-}
 #endif
 
 void handle_syscall(uint64_t* regs, int allow_kekcall)
@@ -190,20 +88,17 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
         RETURN_HANDLE_SYSCALL();
     }
 #ifndef FREEBSD
-    if(uelf_is_no_tf())
-    {
-        if(IS(mprotect))
-        {
-            METRIC_INC(syscall_fix_dispatches);
-            observe_syscall_armed(KSTUFF_SYSCALL_MPROTECT);
-            widen_mprotect_max_prot(regs);
-            RETURN_HANDLE_SYSCALL();
-        }
-    }
-    else if(IS(mprotect) || IS_FPKG(mdbg_call))
+    if(IS(mprotect) || IS_FPKG(mdbg_call))
     {
         METRIC_INC(syscall_fix_dispatches);
         observe_syscall_armed(IS(mprotect) ? KSTUFF_SYSCALL_MPROTECT : KSTUFF_SYSCALL_MDBG_CALL);
+#if KSTUFF_KELF_NO_TF
+        if(IS(mprotect))
+        {
+            handle_syscall_mprotect_notf(regs);
+            RETURN_HANDLE_SYSCALL();
+        }
+#endif
         handle_syscall_fix(regs);
         RETURN_HANDLE_SYSCALL();
     }
@@ -231,50 +126,39 @@ void handle_syscall(uint64_t* regs, int allow_kekcall)
     {
         METRIC_INC(syscall_fself_dispatches);
         observe_syscall_armed(KSTUFF_SYSCALL_EXECVE);
-        if(uelf_is_no_tf())
-            handle_aslr_notf_execve(regs);
-        else
-            handle_fself_syscall(regs);
+#if KSTUFF_KELF_NO_TF
+        handle_aslr_notf_execve(regs);
+#else
+        handle_fself_syscall(regs);
+#endif
         RETURN_HANDLE_SYSCALL();
     }
     if(IS(dynlib_load_prx))
     {
-        if(!uelf_is_no_tf())
-        {
-            METRIC_INC(syscall_fself_dispatches);
-            observe_syscall_armed(KSTUFF_SYSCALL_DYNLIB_LOAD_PRX);
-            handle_fself_syscall(regs);
-        }
+        METRIC_INC(syscall_fself_dispatches);
+        observe_syscall_armed(KSTUFF_SYSCALL_DYNLIB_LOAD_PRX);
+        handle_fself_syscall(regs);
         RETURN_HANDLE_SYSCALL();
     }
     if(IS(get_self_auth_info))
     {
-        if(!uelf_is_no_tf())
-        {
-            METRIC_INC(syscall_fself_dispatches);
-            observe_syscall_armed(KSTUFF_SYSCALL_GET_SELF_AUTH_INFO);
-            handle_fself_syscall(regs);
-        }
+        METRIC_INC(syscall_fself_dispatches);
+        observe_syscall_armed(KSTUFF_SYSCALL_GET_SELF_AUTH_INFO);
+        handle_fself_syscall(regs);
         RETURN_HANDLE_SYSCALL();
     }
     if(IS(get_sdk_compiled_version))
     {
-        if(!uelf_is_no_tf())
-        {
-            METRIC_INC(syscall_fself_dispatches);
-            observe_syscall_armed(KSTUFF_SYSCALL_GET_SDK_COMPILED_VERSION);
-            handle_fself_syscall(regs);
-        }
+        METRIC_INC(syscall_fself_dispatches);
+        observe_syscall_armed(KSTUFF_SYSCALL_GET_SDK_COMPILED_VERSION);
+        handle_fself_syscall(regs);
         RETURN_HANDLE_SYSCALL();
     }
     if(IS_FPKG(get_fpkg_sdk_compiled_version))
     {
-        if(!uelf_is_no_tf())
-        {
-            METRIC_INC(syscall_fself_dispatches);
-            observe_syscall_armed(KSTUFF_SYSCALL_GET_FPKG_SDK_COMPILED_VERSION);
-            handle_fself_syscall(regs);
-        }
+        METRIC_INC(syscall_fself_dispatches);
+        observe_syscall_armed(KSTUFF_SYSCALL_GET_FPKG_SDK_COMPILED_VERSION);
+        handle_fself_syscall(regs);
         RETURN_HANDLE_SYSCALL();
     }
 #endif
@@ -406,21 +290,43 @@ static inline int is_fself_trap_rip(uint64_t rip)
         || rip == (uint64_t)decryptMultipleSelfBlocks_epilogue;
 }
 
+#if KSTUFF_KELF_NO_TF
 // Any thread that read the poisoned owner faults here, so match on the value rather than a one-shot flag.
 static int try_handle_gp_probe(uint64_t* regs)
 {
+#if KSTUFF_FSELF_P3
     if(try_handle_fself_p3_gp(regs))
         return 1;
+#endif
+#if KSTUFF_FPKG_P2
+    // Per-scope cleanup-mutex plants (encoding scope slot in bits 8..10) must win over any stale kms/lock tag left in r13/rcx.
+    for(int i = 0; i <= R15; i++)
+        if((regs[i] & ~KSTUFF_CLEANUP_MTX_POISON_SLOT_MASK) == KSTUFF_CLEANUP_MTX_POISON)
+            return fpkg_p2_handle_cleanup_gp(regs, i);
+#endif
     int reg = -1;
+#if KSTUFF_FPKG_P2
+    // Match P3's owner-read order: sx_xlock faults on the owner in r13 (spin) or rcx (sleepq lock),
+    // so prefer those registers regardless of which P2 tag they hold.
+    if(regs[R13] == KSTUFF_GP_PROBE_POISON
+    || regs[R13] == KSTUFF_IDX_LOCK_POISON || regs[R13] == KSTUFF_IDX_LOCK_HELD)
+        reg = R13;
+    else if(regs[RCX] == KSTUFF_GP_PROBE_POISON
+         || regs[RCX] == KSTUFF_IDX_LOCK_POISON || regs[RCX] == KSTUFF_IDX_LOCK_HELD)
+        reg = RCX;
+    else
+#endif
     for(int i = 0; i <= R15; i++)
         if(regs[i] == KSTUFF_GP_PROBE_POISON
+#if KSTUFF_FPKG_P2
         || regs[i] == KSTUFF_IDX_LOCK_POISON || regs[i] == KSTUFF_IDX_LOCK_HELD
-        || regs[i] == KSTUFF_CLEANUP_MTX_POISON)
+#endif
+        )
             reg = i;
-    if(reg >= 0 && regs[reg] == KSTUFF_CLEANUP_MTX_POISON)
-        return fpkg_p2_handle_cleanup_gp(regs, reg);
+#if KSTUFF_FPKG_P2
     if(reg >= 0 && regs[reg] != KSTUFF_GP_PROBE_POISON)
         return fpkg_p2_handle_idx_lock_gp(regs, reg);
+#endif
     if(reg < 0 || !shared_area.gp_probe.lock)
         return 0;
     uint64_t phys, limit;
@@ -429,7 +335,14 @@ static int try_handle_gp_probe(uint64_t* regs)
     uint64_t td;
     if(copy_current_thread_from_pcpu_cached(&td))
         return 0;
+#if KSTUFF_FPKG_P2
     fpkg_p2_handle_sbl_gp(regs, td, phys);
+#else
+    // cmpxchg so a later acquirer that already took the restored lock is never clobbered.
+    uint64_t expected = KSTUFF_GP_PROBE_POISON;
+    __atomic_compare_exchange_n((uint64_t*)__builtin_assume_aligned(DMEM + phys, 8), &expected, 1, 0,
+                                __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+#endif
     // The spin loop reads the owner's state; pointing it at ourselves keeps it valid and the next re-read sees the free word.
     regs[reg] = td;
     if(__atomic_load_n(&shared_area.gp_probe.seq, __ATOMIC_ACQUIRE))
@@ -450,20 +363,24 @@ static int try_handle_gp_probe(uint64_t* regs)
     __atomic_store_n(&shared_area.gp_probe.seq, 1, __ATOMIC_RELEASE);
     return 1;
 }
+#endif
 
 static inline int handle_kernel_trap_fast(uint64_t* regs, uint64_t rip)
 {
-    if(uelf_is_no_tf())
-    {
-        if(try_handle_aslr_notf_return(regs))
-            return 1;
-        if(try_handle_fpkg_p2_return(regs))
-            return 1;
-        if(try_handle_aslr_notf_gp(regs))
-            return 1;
-        if(try_handle_gp_probe(regs))
-            return 1;
-    }
+#if KSTUFF_KELF_NO_TF
+    if(try_handle_aslr_notf_return(regs))
+        return 1;
+#endif
+#if KSTUFF_FPKG_P2
+    if(try_handle_fpkg_p2_return(regs))
+        return 1;
+#endif
+#if KSTUFF_KELF_NO_TF
+    if(try_handle_aslr_notf_gp(regs))
+        return 1;
+    if(try_handle_gp_probe(regs))
+        return 1;
+#endif
     if(rip == (uint64_t)sceSblServiceMailbox)
         return try_handle_mailbox_trap(regs);
     if(is_fpkg_trap_rip(rip))
@@ -497,12 +414,38 @@ static inline int handle_kernel_trap_fast(uint64_t* regs, uint64_t rip)
             return 1;
         }
     }
+    if((regs[RAX] >> 48) == 0xdeb7)
+    {
+        const int64_t delta = (int64_t)(rip - (uint64_t)sceSblServiceCryptAsync);
+        if(delta > -0x2000 && delta < 0x2000)
+        {
+            static uint16_t diag_count;
+            if(diag_count < 8)
+            {
+                diag_count++;
+                KLOGK(KLOGK_URGENT,
+                      "P2 crypt miss rip=%lx base=%lx delta=%lx rax=%lx",
+                      rip, (uint64_t)sceSblServiceCryptAsync,
+                      (uint64_t)delta, regs[RAX]);
+            }
+        }
+    }
     return handle_generic_decrypt_trap(regs);
 }
 #endif
 
+void uelf_diag_mark(uint64_t v)
+{
+#if KSTUFF_DIAG_MARKERS
+    *(volatile uint64_t*)&shared_area.diag_marker = v;
+#else
+    (void)v;
+#endif
+}
+
 void handle(uint64_t* regs)
 {
+    uelf_diag_mark(0x1010);
     METRIC_TIME_START(start_cycles);
 #define RETURN_HANDLE() do { METRIC_TIME(handle_cycles_total, handle_cycles_max, start_cycles); return; } while(0)
     METRIC_INC(handle_entries);
@@ -513,15 +456,16 @@ void handle(uint64_t* regs)
         METRIC_INC(handle_from_userspace_entries);
     if(!initial_from_user)
         regs[EFLAGS] |= 0x10000; //RF
-#ifndef FREEBSD
-    if(uelf_is_no_tf())
-    {
-        // Acquisitions by other paths consume the poison, so every UELF entry re-plants it while an FPKG syscall has it armed.
-        fpkg_p2_rearm();
-        // A handover or heal leaves "auth sm sx" natively free; re-plant the hook as soon as anything enters UELF.
-        fself_p3_rearm();
-        aslr_notf_rearm();
-    }
+#if KSTUFF_FPKG_P2
+    // Acquisitions by other paths consume the poison, so every UELF entry re-plants it while an FPKG syscall has it armed.
+    fpkg_p2_rearm();
+#endif
+#if KSTUFF_FSELF_P3
+    // A handover or heal leaves "auth sm sx" natively free; re-plant the hook as soon as anything enters UELF.
+    fself_p3_rearm();
+#endif
+#if KSTUFF_KELF_NO_TF
+    aslr_notf_rearm();
 #endif
     if(__builtin_expect(!initial_from_user && !initial_from_copyio, 1)
     && __builtin_expect(rip != (uint64_t)syscall_before && rip != (uint64_t)doreti_iret, 1)
@@ -561,6 +505,7 @@ from_userspace:
         const int from_user = !!(regs[CS] & 3);
         if(from_user) //from userspace
         {
+            uelf_diag_mark(0x1011);
             //determine correct gsbase for userspace
             uint64_t pcb;
             uint64_t gsbase;
@@ -573,6 +518,7 @@ from_userspace:
             if(copy_to_wrmsr_args_cached(args))
                 RETURN_HANDLE();
         }
+        uelf_diag_mark(0x1012);
         //inject a fake #DB/#BP/#GP exception
         uint64_t stack;
 #ifndef FREEBSD
@@ -590,6 +536,7 @@ from_userspace:
                 stack = regs[RSP];
         }
         stack &= -16;
+        uelf_diag_mark(0x1013);
         if(have_error_code)
         {
             stack -= 48;
@@ -615,6 +562,7 @@ from_userspace:
         regs[EFLAGS] = 2;
         regs[RSP] = stack;
         regs[SS] = 0;
+        uelf_diag_mark(0x1014);
         }
     }
     else if(regs[RIP] == (uint64_t)syscall_before)
@@ -675,6 +623,7 @@ from_userspace:
 
 void main(uint64_t just_return)
 {
+    uelf_diag_mark(0x1000);
     METRIC_INC(uelf_main_entries);
     METRIC_TIME_START(start_cycles);
 #define RETURN_UELF_MAIN() do { \
@@ -687,20 +636,24 @@ void main(uint64_t just_return)
         METRIC_INC(uelf_main_trap_read_failures);
         RETURN_UELF_MAIN();
     }
+    uelf_diag_mark(0x1001);
     uint64_t jr_frame[5];
     if(copy_from_just_return_cached(jr_frame, just_return, sizeof(jr_frame)))
     {
         METRIC_INC(uelf_main_just_return_read_failures);
         RETURN_UELF_MAIN();
     }
+    uelf_diag_mark(0x1002);
     have_error_code = jr_frame[0];
     regs[RDX] = jr_frame[2];
     regs[RCX] = jr_frame[3];
     regs[RAX] = jr_frame[4];
     intno = regs[NREGS];
     handle(regs);
+    uelf_diag_mark(0x1020);
     if(copy_to_trap_frame_cached(regs, NREGS * sizeof(uint64_t)))
         METRIC_INC(uelf_main_trap_write_failures);
+    uelf_diag_mark(0x1021);
     METRIC_TIME(uelf_main_cycles_total, uelf_main_cycles_max, start_cycles);
 #undef RETURN_UELF_MAIN
 }

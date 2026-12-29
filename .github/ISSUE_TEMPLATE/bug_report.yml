@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a bug, crash, kernel panic, or regression in kstuff-ng
+description: Report a bug, crash, kernel panic, or regression in ElKerninoStuff (kstuff-ng 14.xx)
 title: "[Bug]: "
 labels: ["bug"]
 body:
@@ -13,7 +13,7 @@ body:
     attributes:
       label: PS5 Firmware
       description: Exact firmware version on the console.
-      placeholder: "e.g. 13.40, 10.01, 4.03"
+      placeholder: "e.g. 14.00, 14.10, 14.20, 14.22, 14.23, 14.40, 14.42"
     validations:
       required: true
 
@@ -28,12 +28,25 @@ body:
     validations:
       required: true
 
+  - type: dropdown
+    id: console_model
+    attributes:
+      label: Console Model
+      description: Hardware revision of the PS5.
+      options:
+        - "Fat / Launch"
+        - "Slim"
+        - "Pro"
+        - "Unknown"
+    validations:
+      required: true
+
   - type: input
     id: kstuff_version
     attributes:
-      label: kstuff-ng Version / Build
-      description: Release tag (e.g. v1.06) or commit SHA, plus whether you used an official release or a custom build (list any changed Makefile options).
-      placeholder: "e.g. v1.06 kstuff.elf (official release)"
+      label: ElKerninoStuff Version / Build & SHA-256
+      description: Release tag (e.g. v0.1.7) or commit SHA, the SHA-256 of `kstuff.elf` from `kstuff.elf.sha256`, and whether you used an official release or a custom build (list any changed Makefile options).
+      placeholder: "e.g. v0.1.7 (official release)"
     validations:
       required: true
 
@@ -42,7 +55,7 @@ body:
     attributes:
       label: Exploit and Payload Loader
       description: Which jailbreak entrypoint and ELF loader were used.
-      placeholder: "e.g. Y2JB + elfldr, WebKit Autoloader, LUA + elfldr"
+      placeholder: "e.g. ElNino + elfldr, Payload Manager v0.6.6"
     validations:
       required: true
 
@@ -50,8 +63,8 @@ body:
     id: payloads
     attributes:
       label: Other Loaded Payloads / Plugins and Load Order
-      description: List every other payload/plugin loaded and the order/timing, or state "kstuff-ng only".
-      placeholder: "e.g. elfldr -> kstuff-ng 1.06 -> nanodns -> ftpsrv (or kstuff-ng only)"
+      description: List every other payload/plugin loaded and the exact order/timing (README recommended order is `ElKerninoStuff -> shadowmountplus -> nanodns -> ftpsrv`), or state "kstuff-ng only".
+      placeholder: "e.g. elfldr -> ElKerninoStuff v0.1.7 -> shadowmountplus -> nanodns -> ftpsrv (or kstuff-ng only)"
     validations:
       required: true
 
@@ -71,7 +84,7 @@ body:
     id: previous_version
     attributes:
       label: Previous Release Comparison
-      description: Did the same setup work on the previous release (e.g. v1.05)?
+      description: Did the same setup work on the previous release (e.g. v0.1.6)?
       options:
         - "Worked on previous release (regression)"
         - "Also fails on previous release"
@@ -96,8 +109,8 @@ body:
     id: logs
     attributes:
       label: Logs (klog)
-      description: Paste or drag-and-drop relevant klog output (especially `kstuff-ng:`, `fpkg:`, and `fpkg-resume:` lines). If unavailable (e.g. instant KP), briefly state why.
-      placeholder: "Paste klog output (wrap in ``` for readability) or drag-and-drop a .txt/.log file here."
+      description: Paste or attach relevant klog output (especially `kstuff-ng:`, `fpkg:`, and `fpkg-resume:` lines). If unavailable (e.g. instant KP), briefly state why.
+      render: text
     validations:
       required: false
 

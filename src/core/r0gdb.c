@@ -11,6 +11,7 @@
 #include <sys/thr.h>
 #include <machine/sysarch.h>
 #include <signal.h>
+#include <errno.h>
 #include <netinet/in.h>
 #include <netinet/ip6.h>
 #include "r0gdb.h"
@@ -203,26 +204,69 @@ static uint64_t get_thread(void)
     return 0;
 }
 
-static int bind_to_some_cpu(int skip)
+static uint8_t og_affinity[16];
+static int have_og_affinity = 0;
+
+static int bind_to_some_cpu(int skip, int *get_rv_out, int *get_err_out,
+                            uint64_t *mask_lo_out, uint32_t *fail_mask_out,
+                            int *last_err_out)
 {
+    int tid = gettid();
     uint8_t affinity[16] = {0};
-    cpuset_getaffinity(3, 1, gettid(), 16, (void*)affinity);
-    int i = 0;
-    while(i < 16 && !affinity[i])
-        i++;
-    for(int j = 0; j < skip; j++)
-    {
-        affinity[i] &= ~(affinity[i] ^ (affinity[i] - 1));
-        while(i < 16 && !affinity[i])
-            i++;
-    }
-    if(i == 16)
+    errno = 0;
+    int get_rv = cpuset_getaffinity(3, 1, tid, sizeof(affinity), (void*)affinity);
+    int get_err = errno;
+    uint64_t mask_lo = 0;
+    memcpy(&mask_lo, affinity, sizeof(mask_lo));
+
+    if(get_rv_out)
+        *get_rv_out = get_rv;
+    if(get_err_out)
+        *get_err_out = get_err;
+    if(mask_lo_out)
+        *mask_lo_out = mask_lo;
+    if(fail_mask_out)
+        *fail_mask_out = 0;
+    if(last_err_out)
+        *last_err_out = 0;
+
+    if(get_rv != 0)
         return -1;
-    affinity[i] &= (affinity[i] ^ (affinity[i] - 1));
-    i++;
-    while(i < 16)
-        affinity[i++] = 0;
-    return cpuset_setaffinity(3, 1, gettid(), 16, (void*)affinity);
+
+    uint32_t fail_mask = 0;
+    int last_err = 0;
+    int skipped = 0;
+    for(int bit = 0; bit < (int)(sizeof(affinity) * 8); bit++)
+    {
+        if(!(affinity[bit / 8] & (1u << (bit % 8))))
+            continue;
+        if(skipped < skip)
+        {
+            skipped++;
+            continue;
+        }
+        uint8_t cand[16] = {0};
+        cand[bit / 8] = (uint8_t)(1u << (bit % 8));
+        errno = 0;
+        if(cpuset_setaffinity(3, 1, tid, sizeof(cand), (void*)cand) == 0)
+        {
+            if(!have_og_affinity)
+            {
+                memcpy(og_affinity, affinity, sizeof(og_affinity));
+                have_og_affinity = 1;
+            }
+            return 0;
+        }
+        last_err = errno;
+        if(bit < 32)
+            fail_mask |= (1u << bit);
+    }
+
+    if(fail_mask_out)
+        *fail_mask_out = fail_mask;
+    if(last_err_out)
+        *last_err_out = last_err;
+    return -1;
 }
 
 void run_in_kernel(struct regs*);
@@ -267,7 +311,8 @@ static int find_current_tss_cpu(void)
     return -1;
 }
 
-// Write only the IST slots: the scheduler updates rsp0 on every switch, and putting back a stale one corrupts another thread's kernel stack.
+// Write only the IST slots: the scheduler updates rsp0 (+0x04) on every switch,
+// and writing back a stale full TSS corrupts another thread's kernel stack.
 static void write_tss_ists(uint64_t tss, uint64_t ist3, uint64_t ist4, uint64_t ist6)
 {
     uint64_t ist34[2] = {ist3, ist4};
@@ -279,6 +324,7 @@ static int r0gdb_setup(void)
 {
     if(init_run)
         return 0;
+    static unsigned int setup_fail_logged;
     //mlock all our code & data
     const size_t image_size = (size_t)((uintptr_t)_end - (uintptr_t)_start);
     mlock(_start, image_size);
@@ -286,11 +332,34 @@ static int r0gdb_setup(void)
         *(volatile char*)(_start+i);
     // Keep the tracing thread on one allowed scheduler CPU, then derive its
     // APIC/TSS slot from pcpu instead of assuming a fixed CPU-to-APIC map.
-    if(bind_to_some_cpu(0))
+    // On early boot, lower CPUs (e.g. 0-8) can return EPERM even when
+    // cpuset_getaffinity reports 0xffff, so try every bit in the mask.
+    int bind_get_rv = 0, bind_get_err = 0, bind_last_err = 0;
+    uint64_t bind_mask_lo = 0;
+    uint32_t bind_fail_mask = 0;
+    if(bind_to_some_cpu(0, &bind_get_rv, &bind_get_err, &bind_mask_lo,
+                        &bind_fail_mask, &bind_last_err))
+    {
+        if(!(setup_fail_logged & 1u))
+        {
+            setup_fail_logged |= 1u;
+            klog_printf("kstuff-ng: r0gdb_setup: bind_to_some_cpu failed (tid=%d get_rv=%d get_err=%d mask=0x%lx fail_mask=0x%x last_err=%d)\n",
+                gettid(), bind_get_rv, bind_get_err, (unsigned long)bind_mask_lo,
+                bind_fail_mask, bind_last_err);
+        }
         return -1;
+    }
     int active_cpu = find_current_tss_cpu();
     if(active_cpu < 0)
+    {
+        if(!(setup_fail_logged & 2u))
+        {
+            setup_fail_logged |= 2u;
+            klog_printf("kstuff-ng: r0gdb_setup: find_current_tss_cpu failed (tid=%d thread=0x%lx)\n",
+                gettid(), (unsigned long)get_thread());
+        }
         return -1;
+    }
     //resolve addresses
     iret = offsets.doreti_iret;
     volatile uint64_t add_rsp_0xe8_iret = offsets.add_rsp_iret;
@@ -300,10 +369,26 @@ static int r0gdb_setup(void)
         if(!gadget_stacks[cpu])
             gadget_stacks[cpu] = kmalloc(R0GDB_GADGET_STACK_SIZE);
         if(!gadget_stacks[cpu])
+        {
+            if(!(setup_fail_logged & 4u))
+            {
+                setup_fail_logged |= 4u;
+                klog_printf("kstuff-ng: r0gdb_setup: gadget_stack alloc failed (cpu=%d pktopts=0x%lx)\n",
+                    cpu, (unsigned long)victim_pktopts);
+            }
             return -1;
+        }
         for(int previous = 0; previous < cpu; previous++)
             if(gadget_stacks[previous] == gadget_stacks[cpu])
+            {
+                if(!(setup_fail_logged & 8u))
+                {
+                    setup_fail_logged |= 8u;
+                    klog_printf("kstuff-ng: r0gdb_setup: duplicate gadget_stack (cpu=%d prev=%d addr=0x%lx)\n",
+                        cpu, previous, (unsigned long)gadget_stacks[cpu]);
+                }
                 return -1;
+            }
         initialize_gadget_stack(gadget_stacks[cpu]);
     }
     for(int cpu = 0; cpu < R0GDB_CPU_COUNT; cpu++)
@@ -343,7 +428,7 @@ static int r0gdb_setup(void)
     gate[4] = 6;
     copyin(offsets.idt+179*16, gate, 16);
     init_run = 1;
-    LOAD_LOG("kstuff-ng: DIAG SET_OK r0gdb_setup done (idt gates installed)\n"); diag_settle(150000);
+    klog_printf("kstuff-ng: DIAG SET_OK r0gdb_setup done (idt gates installed)\n"); diag_settle(150000);
     return 0;
 }
 
@@ -382,10 +467,10 @@ int r0gdb_rop_mode(void)
     static int mode = -1;
     if(mode < 0)
     {
-        uint32_t ver = r0gdb_get_fw_version();
-        if(ver == 0)
+        uint32_t fw = r0gdb_get_fw_version() >> 16;
+        if(!fw)
             return 0;
-        mode = (ver >> 16) >= 0x1400;
+        mode = fw >= 0x1400;
     }
     return mode;
 }
@@ -426,14 +511,35 @@ static uint64_t rop_kfncall(uint64_t fn, const uint64_t* args)
     return regs.rax;
 }
 
+void r0gdb_restore_affinity(void)
+{
+    if(!have_og_affinity)
+        return;
+    int tid = gettid();
+    errno = 0;
+    if(cpuset_setaffinity(3, 1, tid, sizeof(og_affinity), (void*)og_affinity) != 0)
+    {
+        uint64_t mask_lo = 0;
+        memcpy(&mask_lo, og_affinity, sizeof(mask_lo));
+        klog_printf("kstuff-ng: r0gdb_restore_affinity failed (tid=%d mask=0x%lx err=%d)\n",
+            tid, (unsigned long)mask_lo, errno);
+        return;
+    }
+    have_og_affinity = 0;
+}
+
 void r0gdb_cleanup(void)
 {
     if (!init_run)
+    {
+        r0gdb_restore_affinity();
         return;
+    }
     // ROP mode never cleared TF from SFMASK, so there is nothing to put back.
     if(!r0gdb_rop_mode())
         r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) | 0x100);
     r0gdb_restore_gates();
+    r0gdb_restore_affinity();
 }
 
 uint64_t r0gdb_rdmsr(uint32_t ecx)
@@ -564,9 +670,9 @@ static int r0gdb_trace(size_t trace_size)
     {
         if(r0gdb_setup())
             goto fail_trace_setup;
-        LOAD_LOG("kstuff-ng: DIAG TRC_SETUP_OK calling first run_in_kernel (wrmsr MSR_SF_MASK)\n"); diag_settle(150000);
+        klog_printf("kstuff-ng: DIAG TRC_SETUP_OK calling first run_in_kernel (wrmsr MSR_SF_MASK)\n"); diag_settle(150000);
         r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) & -0x101);
-        LOAD_LOG("kstuff-ng: DIAG TRC_MSR_OK run_in_kernel works\n"); diag_settle(150000);
+        klog_printf("kstuff-ng: DIAG TRC_MSR_OK run_in_kernel works\n"); diag_settle(150000);
         char* stack = mmap(0, 16384, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
         if(stack == MAP_FAILED)
             goto fail_trace_setup;
@@ -732,6 +838,7 @@ uint64_t r0gdb_kfncall(uint64_t fn, ...)
     fncall_fn = fn;
     if(r0gdb_instrument(0))
         return 0;
+    klog_printf("kstuff-ng: DIAG KF_INSTR_OK instrument+trace returned; about to trace getpid\n"); diag_settle(150000);
     void(*p_getpid)(void) = WRAPPER(getpid);
     trace_prog = getpid_to_fncall;
     if(!sys_getpid)

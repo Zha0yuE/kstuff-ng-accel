@@ -4,6 +4,14 @@
 #include <sys/sysent.h>
 #include <sys/syscall.h>
 #include <signal.h>
+#include <pthread.h>
+#include <sys/cpuset.h>
+#include <sys/thr.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <errno.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <unistd.h>
 #include <stdio.h>
@@ -13,6 +21,7 @@
 #include <time.h>
 #include "r0gdb.h"
 #include "diag.h"
+#include "shellcore_scan.h"
 #include "offsets.h"
 #include "libkernel_getpid.h"
 #include "structs.h"
@@ -36,23 +45,6 @@ __attribute__((noreturn)) void die(int line)
 }
 
 #define die() die(__LINE__)
-
-void load_stamp(const char* phase)
-{
-#if !KSTUFF_DIAG_SLOW
-    if(!r0gdb_rop_mode())
-        return;
-#endif
-    static uint64_t first_ms, last_ms;
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    uint64_t ms = (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
-    if(!first_ms)
-        first_ms = last_ms = ms;
-    LOAD_LOG("kstuff-ng: LOAD t=%lums (+%lums) %s\n",
-             (unsigned long)(ms - first_ms), (unsigned long)(ms - last_ms), phase);
-    last_ms = ms;
-}
 
 extern uint64_t kdata_base;
 
@@ -116,12 +108,19 @@ static void copyin_page_or_die(uint64_t dst, const uint64_t page[512])
 
 #define kmalloc my_kmalloc
 
-// Unified UELF images can exceed a single 4 MiB block mid-install, so refill in 1 MiB chunks.
+#if KSTUFF_KELF_NO_TF
+// Larger P2 UELF images likely overflow one 4 MiB block mid-install, so refill with smaller blocks and log each refill.
 static uint64_t mem_blocks[32];
 enum { KMALLOC_CHUNK_SIZE = 1 << 20 };
+#else
+static uint64_t mem_blocks[8];
+enum { KMALLOC_CHUNK_SIZE = 1 << 22 };
+#endif
 enum { KMALLOC_SLOTS = sizeof(mem_blocks) / sizeof(mem_blocks[0]) };
-// On 14.xx no-TF, once the KELF #GP hook owns TSS IST3, r0gdb's int9 gate (also IST3) can no longer run kernel calls, so the pool can't grow.
+#if KSTUFF_KELF_NO_TF
+// Once the KELF #GP hook owns TSS IST3, r0gdb's int9 gate (also IST3) can no longer run kernel calls, so the pool can't grow.
 static int kmalloc_pool_frozen;
+#endif
 
 static size_t align_up(size_t value, size_t alignment)
 {
@@ -130,11 +129,13 @@ static size_t align_up(size_t value, size_t alignment)
 
 static void kmalloc_add_block(size_t min_size)
 {
+#if KSTUFF_KELF_NO_TF
     if(kmalloc_pool_frozen)
     {
         klog_printf("kstuff-ng: DIAG KB pool exhausted after IST3 handover (need 0x%lx)\n", (unsigned long)min_size);
         die();
     }
+#endif
     size_t block_size = align_up(min_size, 4096);
     if(block_size < KMALLOC_CHUNK_SIZE)
         block_size = KMALLOC_CHUNK_SIZE;
@@ -142,10 +143,9 @@ static void kmalloc_add_block(size_t min_size)
     {
         if(mem_blocks[i] || mem_blocks[i+1])
             continue;
-        if(r0gdb_rop_mode())
-        {
-            klog_printf("kstuff-ng: DIAG KB add slot=%d size=0x%lx\n", i / 2, (unsigned long)block_size); diag_settle(60000);
-        }
+#if KSTUFF_KELF_NO_TF
+        klog_printf("kstuff-ng: DIAG KB add slot=%d size=0x%lx\n", i / 2, (unsigned long)block_size); diag_settle(60000);
+#endif
         /* The kernel allocator uses M_NOWAIT. Do not spin forever if memory
          * pressure prevents this pool from being allocated. */
         for(int attempt = 0; attempt < 32 && !mem_blocks[i]; attempt++)
@@ -157,10 +157,9 @@ static void kmalloc_add_block(size_t min_size)
         if(!mem_blocks[i])
             die();
         mem_blocks[i+1] = mem_blocks[i] + block_size;
-        if(r0gdb_rop_mode())
-        {
-            klog_printf("kstuff-ng: DIAG KB slot=%d -> 0x%lx\n", i / 2, (unsigned long)mem_blocks[i]); diag_settle(60000);
-        }
+#if KSTUFF_KELF_NO_TF
+        klog_printf("kstuff-ng: DIAG KB slot=%d -> 0x%lx\n", i / 2, (unsigned long)mem_blocks[i]); diag_settle(60000);
+#endif
         return;
     }
     die();
@@ -457,6 +456,106 @@ static int phys_copyout(void* dst, uint64_t vaddr, uint64_t sz,
     return 0;
 }
 
+/* Single-pass 2 MiB PML1 cache for read-only scans and per-build CR3 setup.
+ * Keep each instance local to one operation so stale translations never persist. */
+struct phys_walk_cache {
+    uint64_t va_2m_base;
+    uint64_t huge_phys_base;
+    uint64_t pml1[512];
+    int valid;
+    int is_huge;
+};
+
+static uint64_t virt2phys_cached(uintptr_t addr, uint64_t* phys_limit,
+                                 uint64_t dmap, uint64_t pml,
+                                 struct phys_walk_cache* cache)
+{
+    if(!cache)
+        return virt2phys(addr, phys_limit, dmap, pml);
+    if(!dmap) dmap = get_dmap_base();
+    if(!pml) pml = r0gdb_read_cr3();
+    const uint64_t va_2m = (uint64_t)addr & ~0x1fffffull;
+    if(!cache->valid || cache->va_2m_base != va_2m)
+    {
+        cache->valid = 0;
+        cache->is_huge = 0;
+        uint64_t cur = pml;
+        for(int i = 39; i >= 21; i -= 9)
+        {
+            uint64_t entry = 0;
+            if(copyout(&entry, dmap + cur + (((uint64_t)addr & (0x1ffull << i)) >> (i - 3)), 8) != 8)
+                return UINT64_MAX;
+            if(!(entry & 1))
+                return UINT64_MAX;
+            if(entry & 128)
+            {
+                uint64_t phys = (entry & ((1ull << 52) - (1ull << i)))
+                              | ((uint64_t)addr & ((1ull << i) - 1));
+                cache->va_2m_base = va_2m;
+                cache->huge_phys_base = phys & ~0x1fffffull;
+                cache->is_huge = 1;
+                cache->valid = 1;
+                break;
+            }
+            cur = entry & ((1ull << 52) - (1ull << 12));
+        }
+        if(!cache->valid)
+        {
+            if(copyout(cache->pml1, dmap + cur, sizeof(cache->pml1)) != (ssize_t)sizeof(cache->pml1))
+                return UINT64_MAX;
+            cache->va_2m_base = va_2m;
+            cache->is_huge = 0;
+            cache->valid = 1;
+        }
+    }
+    if(cache->is_huge)
+    {
+        uint64_t phys = cache->huge_phys_base | ((uint64_t)addr & 0x1fffffull);
+        if(phys_limit) *phys_limit = (phys | 0x1fffffull) + 1;
+        return phys;
+    }
+    uint64_t pte = cache->pml1[((uint64_t)addr >> 12) & 0x1ffull];
+    if(!(pte & 1))
+        return UINT64_MAX;
+    uint64_t phys = (pte & ((1ull << 52) - (1ull << 12))) | ((uint64_t)addr & 0xfffull);
+    if(phys_limit) *phys_limit = (phys | 0xfffull) + 1;
+    return phys;
+}
+
+static int phys_copyout_cached(void* dst, uint64_t vaddr, uint64_t sz,
+                               uint64_t dmap, uint64_t pml,
+                               struct phys_walk_cache* cache)
+{
+    char* p_dst = dst;
+    uint64_t phys, phys_end;
+    while(sz)
+    {
+        phys = virt2phys_cached(vaddr, &phys_end, dmap, pml, cache);
+        if(phys == UINT64_MAX)
+            return -1;
+        size_t chk = phys_end - phys;
+        if(chk > 4096)
+            chk = 4096;
+        if(sz < chk)
+            chk = sz;
+        ssize_t copied = copyout(p_dst, dmap + phys, chk);
+        if(copied < 0 || (size_t)copied != chk)
+            return -1;
+        vaddr += chk;
+        p_dst += chk;
+        sz -= chk;
+    }
+    return 0;
+}
+
+static uint64_t diag_now_ms(void)
+{
+    struct timespec ts;
+    if(clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull;
+}
+
 uint64_t find_empty_pml4_index(int idx)
 {
     uint64_t dmap = get_dmap_base();
@@ -491,13 +590,24 @@ static void build_uelf_shared_area_mapping(uint64_t pml1[512],
     || user_address + SHARED_AREA_SIZE > uelf_virt_base + 0x200000)
         die();
 
+    struct phys_walk_cache* cache = mmap(0, sizeof(*cache),
+                                         PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANON, -1, 0);
+    struct phys_walk_cache* active = (cache == MAP_FAILED) ? 0 : cache;
+    if(active)
+        active->valid = 0;
+
     uint64_t pte = (user_address - uelf_virt_base) >> 12;
     for(uint64_t offset = 0; offset < SHARED_AREA_SIZE; offset += 4096)
     {
-        uint64_t phys = virt2phys_or_die(kernel_address + offset, 0,
-                                        dmap, cr3);
+        uint64_t phys = virt2phys_cached(kernel_address + offset, 0,
+                                         dmap, cr3, active);
+        if(phys == UINT64_MAX)
+            die();
         pml1[pte + offset / 4096] = phys | 7;
     }
+    if(active)
+        munmap(active, sizeof(*active));
 }
 
 void build_uelf_cr3(uint64_t uelf_cr3, void* uelf_base[2],
@@ -575,8 +685,10 @@ int find_proc(const char* name)
     return -1;
 }
 
-// Kernel address of the UELF shared area, for main.c's probe relay on 14.xx.
+#if KSTUFF_KELF_NO_TF
+// Kernel address of the UELF shared area, for main.c's probe relay.
 uint64_t kstuff_shared_area_kernel;
+#endif
 
 static uint64_t remote_syscall(int pid, int nr,
                                uint64_t arg0, uint64_t arg1,
@@ -585,9 +697,11 @@ static uint64_t remote_syscall(int pid, int nr,
 {
     uint64_t args[6] = {arg0, arg1, arg2, arg3, arg4, arg5};
     uint64_t ret = kekcall(pid, nr, (uint64_t)args, 0, 0, 0, KEKCALL_REMOTE_SYSCALL);
-    if(nr == SYS_mprotect && ret && r0gdb_rop_mode())
-        LOAD_LOG("kstuff-ng: DIAG MP remote mprotect pid=%d addr=0x%lx prot=%d -> %ld\n",
+#if KSTUFF_KELF_NO_TF
+    if(nr == SYS_mprotect && ret)
+        klog_printf("kstuff-ng: DIAG MP remote mprotect pid=%d addr=0x%lx prot=%d -> %ld\n",
             pid, (unsigned long)arg0, (int)arg2, (long)ret);
+#endif
     return ret;
 }
 
@@ -635,7 +749,7 @@ struct shellcore_patch
     uint64_t offset;
     char* data;
     size_t sz;
-    // Optional original bytes: a site not verified against that firmware's own dump is skipped unless they match.
+    // Optional original bytes: skip the site unless the firmware matches.
     char* expected;
     size_t expected_sz;
 };
@@ -1069,22 +1183,12 @@ static int install_shellcore_fpkg_hook(
             (uint64_t)-1, 0);
         if(wrapper_base >= 0x10000 && wrapper_base < 0x0000800000000000ull)
             break;
-        char mb[160];
-        snprintf(mb, sizeof(mb),
-                 "fpkg scope: wrapper mmap attempt %d ret=0x%lx",
-                 attempt, (unsigned long)wrapper_base);
-        klog_printf("kstuff-ng: %s\n", mb);
+        klog_printf("kstuff-ng: fpkg scope: wrapper mmap attempt %d ret=0x%lx\n",
+                    attempt, (unsigned long)wrapper_base);
         usleep(20000);
     }
     if(wrapper_base < 0x10000 || wrapper_base >= 0x0000800000000000ull)
-    {
-        char mb[160];
-        snprintf(mb, sizeof(mb),
-                 "fpkg scope: wrapper mmap failed ret=0x%lx",
-                 (unsigned long)wrapper_base);
-        klog_printf("kstuff-ng: %s\n", mb);
         return shellcore_fpkg_fail("fpkg scope: wrapper mmap failed");
-    }
     if(remote_syscall(pid, SYS_mlock, wrapper_base,
                       SHELLCORE_FPKG_WRAPPER_MAP_SIZE, 0, 0, 0, 0))
     {
@@ -1526,65 +1630,191 @@ enum kit_type kit = get_kit_type();
  * (31 C0): this sets eax to zero and makes the following je take its
  * zero-result branch. The scan is bounded to the text segment; the target
  * page is locked before the physical write. No match leaves code untouched. */
-static int scan_and_patch_sbl_deact_expired2(
-    int pid, uint64_t shellcore_base, uint64_t text_end,
-    uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked)
+struct rif_expiry_match_ctx {
+    uint64_t shellcore_base;
+    size_t scan_size;
+    uint64_t dmap;
+    uint64_t cr3;
+    struct phys_walk_cache* cache;
+    uint64_t site;
+    uint64_t dest;
+};
+
+static int match_rif_expiry_candidate(uint64_t cand, void* raw_ctx)
 {
-    const size_t CHUNK = 64 * 1024, CALL_LOOKBACK = 96;
+    enum { WINDOW_MAX = 0x800 };
+    struct rif_expiry_match_ctx* ctx = raw_ctx;
+    unsigned char win[WINDOW_MAX];
+    size_t win_len = ctx->scan_size - (size_t)cand;
+    if(win_len > sizeof(win))
+        win_len = sizeof(win);
+    if(win_len < 24
+    || phys_copyout_cached(win, ctx->shellcore_base + cand, win_len,
+                           ctx->dmap, ctx->cr3, ctx->cache))
+        return 0;
+    int32_t rel;
+    memcpy(&rel, win + 7, sizeof(rel));
+    const int64_t jb_rel = 11 + (int64_t)rel;
+    if(jb_rel <= 0 || jb_rel >= (int64_t)win_len)
+        return 0;
+    for(size_t k = 11; k + 13 <= win_len; k++)
+    {
+        if(win[k] < 0x48 || win[k] > 0x4F || win[k + 1] != 0xC7)
+            continue;
+        if((win[k + 2] & 0xF8) != 0x80)
+            continue;
+        if(win[k + 3] != 0x00 || win[k + 4] != 0x13
+        || win[k + 5] != 0x01 || win[k + 6] != 0x00)
+            continue;
+        if(win[k + 7] | win[k + 8] | win[k + 9] | win[k + 10])
+            continue;
+        if(win[k + 11] != 0x31 || win[k + 12] != 0xC0)
+            continue;
+        ctx->site = cand;
+        ctx->dest = cand + k;
+        return 1;
+    }
+    return 0;
+}
+
+/* Single-pass scan over ShellCore .text (<= 4 KiB pipe reads + 2 MiB PML1 cache)
+ * covering kit sbl_deact_expired2, SetEndTime RIF expiry, and RifMgr ioctl result.
+ * Signatures are compiled with -O2 in shellcore_scan.c; patch application order and
+ * safety checks match the prior separate scanners. */
+static int scan_and_patch_shellcore_text(
+    int pid, uint64_t shellcore_base, uint64_t text_end,
+    uint64_t dmap, uint64_t cr3, struct shellcore_locked_pages* locked,
+    int want_sbl_deact)
+{
+    enum { JB_OFFSET = 5 };
     if(text_end <= shellcore_base)
         return -1;
     size_t scan_size = text_end - shellcore_base;
     if(scan_size > 32 * 1024 * 1024)
         scan_size = 32 * 1024 * 1024;
-    unsigned char* buf = mmap(0, CHUNK,
+    unsigned char* buf = mmap(0, SHELLCORE_SCAN_TAIL_KEEP + SHELLCORE_SCAN_CHUNK,
                               PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (buf == MAP_FAILED) return -1;
+    if(buf == MAP_FAILED)
+        return -1;
+    struct phys_walk_cache* cache = mmap(0, sizeof(*cache),
+                                         PROT_READ | PROT_WRITE,
+                                         MAP_PRIVATE | MAP_ANON, -1, 0);
+    struct phys_walk_cache* active_cache = (cache == MAP_FAILED) ? 0 : cache;
+    if(active_cache)
+        active_cache->valid = 0;
 
-    uint64_t target = 0;
-    for (size_t off = 0; off < scan_size && !target; off += CHUNK) {
-        size_t length = scan_size - off;
-        if(length > CHUNK)
-            length = CHUNK;
-        if(phys_copyout(buf, shellcore_base + off, length, dmap, cr3))
+    struct rif_expiry_match_ctx rif_ctx = {
+        .shellcore_base = shellcore_base,
+        .scan_size = scan_size,
+        .dmap = dmap,
+        .cr3 = cr3,
+        .cache = active_cache,
+    };
+    struct shellcore_scan_state st = {
+        .want_sbl_deact = want_sbl_deact,
+        .on_rif_expiry = match_rif_expiry_candidate,
+        .rif_expiry_ctx = &rif_ctx,
+    };
+
+    const uint64_t t0 = diag_now_ms();
+    size_t tail = 0;
+    for(size_t off = 0; off < scan_size; off += SHELLCORE_SCAN_CHUNK)
+    {
+        size_t primary = scan_size - off;
+        if(primary > SHELLCORE_SCAN_CHUNK)
+            primary = SHELLCORE_SCAN_CHUNK;
+        if(phys_copyout_cached(buf + tail, shellcore_base + off, primary,
+                               dmap, cr3, active_cache))
+        {
+            tail = 0;
             continue;
+        }
+        size_t total = tail + primary;
+        size_t base_off = off - tail;
+        shellcore_scan_window(buf, tail, total, base_off, &st);
+        tail = total < SHELLCORE_SCAN_TAIL_KEEP ? total : SHELLCORE_SCAN_TAIL_KEEP;
+        memmove(buf, buf + total - tail, tail);
+    }
+    const uint64_t scan_ms = diag_now_ms() - t0;
+    munmap(buf, SHELLCORE_SCAN_TAIL_KEEP + SHELLCORE_SCAN_CHUNK);
+    if(active_cache)
+        munmap(active_cache, sizeof(*active_cache));
+    klog_printf("kstuff-ng: DIAG S2b shellcore scan_ms=%lu bytes=0x%lx kit=%d\n",
+                (unsigned long)scan_ms, (unsigned long)scan_size, want_sbl_deact);
 
-        for (size_t i = 0; i + 5 < length; i++) {
-
-            if (buf[i] != 0x41 || buf[i+1] != 0xB8 || buf[i+2] != 0x0B ||
-                buf[i+3] != 0x00 || buf[i+4] != 0x94 || buf[i+5] != 0x80)
-                continue;
-
-            for (size_t j = (i > CALL_LOOKBACK ? i - CALL_LOOKBACK : 0);
-                 j < i; j++) {
-                if (buf[j] != 0xE8) continue;
-                for (size_t k = 5; k < 24 && j + k + 2 < i; k++) {
-                    size_t at = j + k;
-                    if(buf[at] == 0x85 && buf[at + 1] == 0xC0 &&
-                       ((at + 4 <= i && buf[at + 2] == 0x74) ||
-                        (at + 8 <= i && buf[at + 2] == 0x0F &&
-                         buf[at + 3] == 0x84))) {
-                        target = shellcore_base + off + at;
-                        break;
-                    }
-                }
-                if(target) break;
+    if(want_sbl_deact && st.sbl_deact_found)
+    {
+        uint64_t target = shellcore_base + st.sbl_deact_off;
+        uint8_t cur[2];
+        if(phys_copyout(cur, target, 2, dmap, cr3))
+        {
+            shellcore_fpkg_fail("kit ShellCore patch failed");
+            return -1;
+        }
+        if(cur[0] == 0x85 && cur[1] == 0xC0)
+        {
+            const uint8_t patch[2] = { 0x31, 0xC0 };
+            if(lock_shellcore_range(pid, target, sizeof(patch), locked)
+            || phys_copyin(target, patch, sizeof(patch), dmap, cr3))
+            {
+                shellcore_fpkg_fail("kit ShellCore patch failed");
+                return -1;
             }
-            if (target) break;
         }
     }
-    munmap(buf, CHUNK);
-    if (!target) return 0;
 
-    uint8_t cur[2];
-    if (phys_copyout(cur, target, 2, dmap, cr3)) return -1;
-    if (cur[0] == 0x31 && cur[1] == 0xC0) return 0;
-    if (cur[0] != 0x85 || cur[1] != 0xC0) return 0;
+    if(st.rif_expiry_found)
+    {
+        uint8_t cur[2];
+        if(phys_copyout(cur, shellcore_base + rif_ctx.site + JB_OFFSET, 2, dmap, cr3))
+        {
+            shellcore_fpkg_fail("RIF expiry ShellCore patch failed");
+            return -1;
+        }
+        if(cur[0] == 0x0F && cur[1] == 0x82)
+        {
+            const int64_t disp = (int64_t)rif_ctx.dest
+                               - (int64_t)(rif_ctx.site + JB_OFFSET + 5);
+            if(disp >= -0x80000000ll && disp <= 0x7fffffffll)
+            {
+                const int32_t rel = (int32_t)disp;
+                uint8_t patch[6] = { 0xE9, 0, 0, 0, 0, 0x90 };
+                memcpy(patch + 1, &rel, sizeof(rel));
+                if(lock_shellcore_range(pid, shellcore_base + rif_ctx.site + JB_OFFSET,
+                                        sizeof(patch), locked)
+                || phys_copyin(shellcore_base + rif_ctx.site + JB_OFFSET, patch,
+                               sizeof(patch), dmap, cr3))
+                {
+                    shellcore_fpkg_fail("RIF expiry ShellCore patch failed");
+                    return -1;
+                }
+                klog_printf("kstuff-ng: DIAG RIF expiry bypass ShellCore+0x%lx -> +0x%lx\n",
+                            (unsigned long)(rif_ctx.site + JB_OFFSET),
+                            (unsigned long)rif_ctx.dest);
+            }
+        }
+    }
 
-    const uint8_t patch[2] = { 0x31, 0xC0 };
-    if(lock_shellcore_range(pid, target, sizeof(patch), locked) ||
-       phys_copyin(target, patch, sizeof(patch), dmap, cr3))
-        return -1;
+    if(!st.rif_ioctl_found || st.rif_ioctl_matches != 1)
+    {
+        klog_printf("kstuff-ng: DIAG RIF ioctl result bypass skipped: %d matches\n",
+                    st.rif_ioctl_matches);
+    }
+    else
+    {
+        const uint8_t patch[3] = { 0x31, 0xC0, 0xC3 };
+        if(lock_shellcore_range(pid, shellcore_base + st.rif_ioctl_site,
+                                sizeof(patch), locked)
+        || phys_copyin(shellcore_base + st.rif_ioctl_site, patch,
+                       sizeof(patch), dmap, cr3))
+        {
+            shellcore_fpkg_fail("RIF ioctl ShellCore patch failed");
+            return -1;
+        }
+        klog_printf("kstuff-ng: DIAG RIF ioctl result bypass ShellCore+0x%lx\n",
+                    (unsigned long)st.rif_ioctl_site);
+    }
     return 0;
 }
 
@@ -1615,19 +1845,19 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
                                   - shellcore_base))
         return shellcore_fpkg_fail("fpkg scope: invalid ShellCore text segment");
     uint64_t text_end = shellcore_base + mod_info.segments[0].size;
-    LOAD_LOG("kstuff-ng: DIAG S1 shellcore pid=%d base=0x%lx size=0x%lx\n", pid,
+    klog_printf("kstuff-ng: DIAG S1 shellcore pid=%d base=0x%lx size=0x%lx\n", pid,
         (unsigned long)shellcore_base, (unsigned long)mod_info.segments[0].size); diag_settle(120000);
     uint64_t cr3, dmap;
     if(get_proc_cr3(pid, &cr3, &dmap))
         return -1;
-    LOAD_LOG("kstuff-ng: DIAG S2 shellcore cr3=0x%lx\n", (unsigned long)cr3); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG S2 shellcore cr3=0x%lx\n", (unsigned long)cr3); diag_settle(120000);
 
     struct shellcore_locked_pages locked = {0};
 
-    if(get_kit_type() != KIT_RETAIL &&
-       scan_and_patch_sbl_deact_expired2(pid, shellcore_base, text_end,
-                                         dmap, cr3, &locked))
-        return shellcore_fpkg_fail("kit ShellCore patch failed");
+    if(scan_and_patch_shellcore_text(pid, shellcore_base, text_end,
+                                     dmap, cr3, &locked,
+                                     get_kit_type() != KIT_RETAIL))
+        return -1;
 
     for(size_t i = 0; i < n_patches; i++)
     {
@@ -1652,20 +1882,20 @@ static int patch_shellcore(const struct shellcore_patch* patches, size_t n_patch
         if(lock_shellcore_range(pid, shellcore_base + patches[i].offset,
                                 patches[i].sz, &locked))
             return -1;
-        LOAD_LOG("kstuff-ng: DIAG S3 patch %lu off=0x%lx sz=%lu\n", (unsigned long)i,
+        klog_printf("kstuff-ng: DIAG S3 patch %lu off=0x%lx sz=%lu\n", (unsigned long)i,
             (unsigned long)patches[i].offset, (unsigned long)patches[i].sz); diag_settle(60000);
         if(phys_copyin(shellcore_base + patches[i].offset, patches[i].data, patches[i].sz, dmap, cr3))
             return -1;
     }
-    LOAD_LOG("kstuff-ng: DIAG S4 %lu inline patches written; fpkg hook next\n", (unsigned long)n_patches); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG S4 %lu inline patches written; fpkg hook next\n", (unsigned long)n_patches); diag_settle(120000);
     if(install_fpkg_hook
     && install_shellcore_fpkg_hook(pid, shellcore_base, text_end,
                                   dmap, cr3, &locked))
         return -1;
-    LOAD_LOG("kstuff-ng: DIAG S5 fpkg hook installed; power hooks next\n"); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG S5 fpkg hook installed; power hooks next\n"); diag_settle(120000);
     if(install_shellcore_power_hooks(pid, shellcore_base, text_end, dmap, cr3, &locked))
         return -1;
-    LOAD_LOG("kstuff-ng: DIAG S6 power hooks installed\n"); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG S6 power hooks installed\n"); diag_settle(120000);
     return 0;
 }
 
@@ -1692,12 +1922,478 @@ uint64_t bench(void)
 #define INT1_IST_INDEX 4
 #define INT3_IST_INDEX 7
 
+#if KSTUFF_KELF_NO_TF
 static volatile int kelf_test_traps;
 static void kelf_test_trap(int sig)
 {
     (void)sig;
     kelf_test_traps++;
 }
+
+#if KSTUFF_DIAG_MARKERS
+static volatile int diag_watch_go;
+static volatile int diag_watch_stop;
+static uint64_t diag_watch_addr;
+static void* diag_watch_fn(void* arg)
+{
+    (void)arg;
+    /* The main thread is pinned to one CPU; let the watcher run on any of them. */
+    uint8_t affinity[16];
+    memset(affinity, 0xff, sizeof(affinity));
+    long tid = 0;
+    thr_self(&tid);
+    cpuset_setaffinity(3, 1, tid, 16, (const cpuset_t*)affinity);
+    uint64_t last = 0;
+    while(!diag_watch_stop)
+    {
+        if(!diag_watch_go)
+        {
+            usleep(1000);
+            continue;
+        }
+        uint64_t v = 0;
+        if(copyout(&v, diag_watch_addr, 8) == 8 && v && v != last)
+        {
+            last = v;
+            char buf[48];
+            int n = snprintf(buf, sizeof(buf), "DIAGMARK 0x%lx\n", (unsigned long)v);
+            if(n > 0)
+                write(1, buf, (size_t)n);
+        }
+        usleep(1000);
+    }
+    return 0;
+}
+#endif
+#endif
+
+#if KSTUFF_DIAG_TEXTDUMP
+static int diag_send_all(int fd, const void* data, size_t len)
+{
+    const char* p = data;
+    while(len)
+    {
+        ssize_t n = send(fd, p, len, 0);
+        if(n <= 0)
+            return -1;
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static int diag_walk_pml2(uint64_t dmap, uint64_t cr3, uint64_t va,
+                          uint64_t* pml2_phys, uint64_t* pml2_idx)
+{
+    uint64_t pml = cr3;
+    for(int level = 39; level > 21; level -= 9)
+    {
+        uint64_t idx = (va & (0x1ffull << level)) >> (level - 3);
+        uint64_t entry = 0;
+        if(copyout(&entry, dmap + pml + idx, 8) != 8 || !(entry & 1))
+            return -1;
+        if(entry & 128)
+            return -2;
+        pml = entry & ((1ull << 52) - (1ull << 12));
+    }
+    *pml2_phys = pml;
+    *pml2_idx = (va >> 21) & 0x1ff;
+    return 0;
+}
+
+static int diag_map_2m(uint64_t dmap, uint64_t cr3, uint64_t phys, uint64_t* mapped_va)
+{
+    uint64_t pa = phys & ~0x1fffffull;
+    uint64_t va = dmap + pa;
+    uint64_t pml2 = 0, idx = 0;
+    int wr = diag_walk_pml2(dmap, cr3, va, &pml2, &idx);
+    if(wr)
+    {
+        klog_printf("kstuff-ng: MAP2M walk failed wr=%d va=0x%lx\n", wr, (unsigned long)va);
+        return -1;
+    }
+    uint64_t slot_phys = pml2 + idx * 8;
+    uint64_t cur = 0;
+    copyout(&cur, dmap + slot_phys, 8);
+    if(!(cur & 1))
+    {
+        uint64_t entry = pa | 0x1e3;
+        ssize_t w = copyin(dmap + slot_phys, &entry, 8);
+        klog_printf("kstuff-ng: MAP2M slot=0x%lx entry=0x%lx w=%zd\n",
+                    (unsigned long)slot_phys, (unsigned long)entry, w);
+        if(w != 8)
+            return -1;
+    }
+    if(mapped_va)
+        *mapped_va = va;
+    return 0;
+}
+
+static void ctl_reply(int fd, const char* fmt, ...)
+{
+    char out[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(out, sizeof(out), fmt, ap);
+    va_end(ap);
+    if(n > 0)
+        diag_send_all(fd, out, (size_t)n < sizeof(out) ? (size_t)n : sizeof(out) - 1);
+}
+
+static void diag_ctl_server(uint64_t dmap, uint64_t cr3)
+{
+    int lfd = socket(AF_INET, SOCK_STREAM, 0);
+    if(lfd < 0)
+    {
+        klog_printf("kstuff-ng: CTL socket failed errno=%d\n", errno);
+        return;
+    }
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(9997);
+    sa.sin_addr.s_addr = htonl(INADDR_ANY);
+    int br = bind(lfd, (const struct sockaddr*)&sa, sizeof(sa));
+    int lr = listen(lfd, 4);
+    klog_printf("kstuff-ng: CTL bind=%d listen=%d errno=%d\n", br, lr, errno);
+    if(br || lr)
+        return;
+    for(;;)
+    {
+        int cfd = accept(lfd, 0, 0);
+        if(cfd < 0)
+        {
+            usleep(10000);
+            continue;
+        }
+        for(;;)
+        {
+            char line[512];
+            int n = 0;
+            int got = 0;
+            while(n < (int)sizeof(line) - 1)
+            {
+                char ch;
+                ssize_t r = recv(cfd, &ch, 1, 0);
+                if(r <= 0)
+                    break;
+                got = 1;
+                if(ch == '\n')
+                    break;
+                if(ch != '\r')
+                    line[n++] = ch;
+            }
+            line[n] = 0;
+            if(!got)
+                break;
+            if(!strcmp(line, "QUIT"))
+            {
+                ctl_reply(cfd, "BYE\nEND\n");
+                break;
+            }
+            if(!strcmp(line, "PING"))
+            {
+                ctl_reply(cfd, "PONG\nEND\n");
+            }
+            else if(!strncmp(line, "WALK ", 5))
+            {
+                unsigned long long uva = 0;
+                if(sscanf(line + 5, "%llx", &uva) != 1)
+                {
+                    ctl_reply(cfd, "ERR parse\nEND\n");
+                    continue;
+                }
+                uint64_t va = (uint64_t)uva;
+                uint64_t pml = cr3;
+                for(int level = 39; level >= 12; level -= 9)
+                {
+                    uint64_t idx = (va & (0x1ffull << level)) >> (level - 3);
+                    uint64_t entry = 0;
+                    ssize_t rr = copyout(&entry, dmap + pml + idx, 8);
+                    ctl_reply(cfd, "L%d idx=0x%lx pml=0x%lx rr=%zd entry=0x%lx\n",
+                              level, (unsigned long)idx, (unsigned long)pml,
+                              rr, (unsigned long)entry);
+                    if(rr != 8 || !(entry & 1))
+                        break;
+                    if((entry & 128) || level == 12)
+                        break;
+                    pml = entry & ((1ull << 52) - (1ull << 12));
+                }
+                uint64_t phys = virt2phys(va, 0, dmap, cr3);
+                ctl_reply(cfd, "PHYS 0x%lx\nEND\n", (unsigned long)phys);
+            }
+            else if(!strncmp(line, "V2P ", 4))
+            {
+                unsigned long long uva = 0;
+                if(sscanf(line + 4, "%llx", &uva) != 1)
+                {
+                    ctl_reply(cfd, "ERR parse\nEND\n");
+                    continue;
+                }
+                uint64_t phys = virt2phys((uint64_t)uva, 0, dmap, cr3);
+                ctl_reply(cfd, "PHYS 0x%lx\nEND\n", (unsigned long)phys);
+            }
+            else if(!strncmp(line, "READ ", 5))
+            {
+                unsigned long long uva = 0;
+                int len = 0;
+                if(sscanf(line + 5, "%llx %d", &uva, &len) != 2 || len <= 0 || len > 256)
+                {
+                    ctl_reply(cfd, "ERR parse\nEND\n");
+                    continue;
+                }
+                uint8_t buf[256];
+                memset(buf, 0, (size_t)len);
+                int r = phys_copyout(buf, (uint64_t)uva, (uint64_t)len, dmap, cr3);
+                char hex[513];
+                for(int j = 0; j < len; j++)
+                    snprintf(hex + j * 2, 3, "%02x", buf[j]);
+                ctl_reply(cfd, "READ r=%d bytes=%s\nEND\n", r, hex);
+            }
+            else if(!strncmp(line, "DREAD ", 6))
+            {
+                unsigned long long phys = 0;
+                int len = 0;
+                if(sscanf(line + 6, "%llx %d", &phys, &len) != 2 || len <= 0 || len > 256)
+                {
+                    ctl_reply(cfd, "ERR parse\nEND\n");
+                    continue;
+                }
+                uint8_t buf[256];
+                memset(buf, 0, (size_t)len);
+                ssize_t rr = copyout(buf, dmap + (uint64_t)phys, (size_t)len);
+                char hex[513];
+                for(int j = 0; j < len; j++)
+                    snprintf(hex + j * 2, 3, "%02x", buf[j]);
+                ctl_reply(cfd, "DREAD r=%zd bytes=%s\nEND\n", rr, hex);
+            }
+            else if(!strncmp(line, "MAPTEST ", 8))
+            {
+                unsigned long long phys = 0;
+                if(sscanf(line + 8, "%llx", &phys) != 1)
+                {
+                    ctl_reply(cfd, "ERR parse\nEND\n");
+                    continue;
+                }
+                uint64_t mva = 0;
+                int mr = diag_map_2m(dmap, cr3, (uint64_t)phys, &mva);
+                uint8_t buf[32];
+                memset(buf, 0, sizeof(buf));
+                ssize_t rr = -1;
+                if(!mr)
+                    rr = copyout(buf, dmap + (uint64_t)phys, sizeof(buf));
+                char hex[65];
+                for(size_t j = 0; j < sizeof(buf); j++)
+                    snprintf(hex + j * 2, 3, "%02x", buf[j]);
+                ctl_reply(cfd, "MAPTEST mr=%d r=%zd bytes=%s\nEND\n", mr, rr, hex);
+            }
+            else if(!strcmp(line, "MAPTEXT"))
+            {
+                uint64_t text_va = kdata_base - 0xce0000;
+                uint64_t text_phys0 = virt2phys(text_va, 0, dmap, cr3);
+                ctl_reply(cfd, "MAPTEXT text_va=0x%lx phys=0x%lx\n",
+                          (unsigned long)text_va, (unsigned long)text_phys0);
+                if(text_phys0 == (uint64_t)-1)
+                {
+                    ctl_reply(cfd, "ERR text virt2phys\nEND\n");
+                    continue;
+                }
+                int map_ok = 1;
+                for(uint64_t off = 0; off < 0xce0000; off += 0x200000)
+                {
+                    uint64_t p = virt2phys(text_va + off, 0, dmap, cr3);
+                    if(p == (uint64_t)-1 || diag_map_2m(dmap, cr3, p, 0))
+                    {
+                        map_ok = 0;
+                        ctl_reply(cfd, "ERR map off=0x%lx p=0x%lx\n",
+                                  (unsigned long)off, (unsigned long)p);
+                        break;
+                    }
+                }
+                if(!map_ok)
+                {
+                    ctl_reply(cfd, "END\n");
+                    continue;
+                }
+                uint8_t probe[32];
+                memset(probe, 0, sizeof(probe));
+                ssize_t pr = copyout(probe, dmap + text_phys0, sizeof(probe));
+                char phex[65];
+                for(size_t j = 0; j < sizeof(probe); j++)
+                    snprintf(phex + j * 2, 3, "%02x", probe[j]);
+                ctl_reply(cfd, "MAPTEXT probe r=%zd bytes=%s\n", pr, phex);
+                int fd = socket(AF_INET, SOCK_STREAM, 0);
+                if(fd >= 0 && pr == (ssize_t)sizeof(probe))
+                {
+                    struct sockaddr_in sa;
+                    memset(&sa, 0, sizeof(sa));
+                    sa.sin_family = AF_INET;
+                    sa.sin_port = htons(9999);
+                    sa.sin_addr.s_addr = htonl((192u << 24) | (168u << 16) | (2u << 8) | 228u);
+                    if(connect(fd, (const struct sockaddr*)&sa, sizeof(sa)) == 0)
+                    {
+                        char hdr[16];
+                        memcpy(hdr, "K1423TXT", 8);
+                        uint64_t tsize = 0xce0000;
+                        memcpy(hdr + 8, &tsize, 8);
+                        int ok = diag_send_all(fd, hdr, sizeof(hdr)) ? 0 : 1;
+                        static uint8_t chunk[0x8000];
+                        uint64_t off = 0;
+                        while(ok && off < tsize)
+                        {
+                            size_t n = tsize - off;
+                            if(n > sizeof(chunk))
+                                n = sizeof(chunk);
+                            ssize_t rr = copyout(chunk, dmap + text_phys0 + off, n);
+                            if(rr != (ssize_t)n || diag_send_all(fd, chunk, n))
+                            {
+                                ok = 0;
+                                ctl_reply(cfd, "ERR read at off=0x%lx rr=%zd\n",
+                                          (unsigned long)off, rr);
+                                break;
+                            }
+                            off += n;
+                        }
+                        ctl_reply(cfd, "MAPTEXT stream ok=%d bytes=0x%lx\nEND\n",
+                                  ok, (unsigned long)off);
+                    }
+                    else
+                    {
+                        ctl_reply(cfd, "ERR connect errno=%d\nEND\n", errno);
+                    }
+                    close(fd);
+                }
+                else
+                {
+                    if(fd >= 0)
+                        close(fd);
+                    ctl_reply(cfd, "END\n");
+                }
+            }
+            else
+            {
+                ctl_reply(cfd, "ERR unknown\nEND\n");
+            }
+        }
+        close(cfd);
+    }
+}
+
+static void diag_text_dump(uint64_t dmap, uint64_t cr3)
+{
+    const struct { const char* name; uint64_t va; } probes[] = {
+        {"doreti_iret", offsets.doreti_iret},
+        {"add_rsp_iret", offsets.add_rsp_iret},
+        {"justreturn", offsets.justreturn},
+        {"justreturn_pop", offsets.justreturn_pop},
+        {"wrmsr_ret", offsets.wrmsr_ret},
+        {"nop_ret", offsets.nop_ret},
+        {"pop_all_iret", offsets.pop_all_iret},
+        {"push_pop_all_iret", offsets.push_pop_all_iret},
+        {"rep_movsb_pop_rbp_ret", offsets.rep_movsb_pop_rbp_ret},
+        {"syscall_cfi_table_jmp_int3", offsets.syscall_cfi_table_jmp_int3},
+        {"cr0_load", offsets.cr0_load},
+        {"cr0_clear_store", offsets.cr0_clear_store},
+        {"cr0_write_ret", offsets.cr0_write_ret},
+        {"store_rax_rdi", offsets.store_rax_rdi},
+        {"savectx_cr0", kdata_base - 0xa95c0d},
+        {"resumectx_cr3", kdata_base - 0xa95a28},
+    };
+    uint64_t data_val = 0;
+    int data_r = phys_copyout(&data_val, kdata_base + 0x28d9ea0, 8, dmap, cr3);
+    klog_printf("kstuff-ng: TEXTPEEK data r=%d val=0x%lx\n",
+                data_r, (unsigned long)data_val);
+
+    uint64_t walk_va = offsets.doreti_iret;
+    uint64_t walk_pml = cr3;
+    for(int level = 39; level >= 12; level -= 9)
+    {
+        uint64_t idx = (walk_va & (0x1ffull << level)) >> (level - 3);
+        uint64_t entry = 0;
+        ssize_t rr = copyout(&entry, dmap + walk_pml + idx, 8);
+        klog_printf("kstuff-ng: TEXTPEEK walk lvl=%d idx=0x%lx pml=0x%lx rr=%zd entry=0x%lx\n",
+                    level, (unsigned long)idx, (unsigned long)walk_pml,
+                    rr, (unsigned long)entry);
+        if(rr != 8 || !(entry & 1))
+            break;
+        if((entry & 128) || level == 12)
+            break;
+        walk_pml = entry & ((1ull << 52) - (1ull << 12));
+    }
+    uint64_t probe_phys = virt2phys(offsets.doreti_iret, 0, dmap, cr3);
+    klog_printf("kstuff-ng: TEXTPEEK virt2phys va=0x%lx -> 0x%lx\n",
+                (unsigned long)offsets.doreti_iret, (unsigned long)probe_phys);
+    if(probe_phys != (uint64_t)-1)
+    {
+        uint8_t dmabuf[24];
+        memset(dmabuf, 0, sizeof(dmabuf));
+        ssize_t dm_r = copyout(dmabuf, dmap + probe_phys, sizeof(dmabuf));
+        char dmhex[sizeof(dmabuf) * 2 + 1];
+        for(size_t j = 0; j < sizeof(dmabuf); j++)
+            snprintf(dmhex + j * 2, 3, "%02x", dmabuf[j]);
+        klog_printf("kstuff-ng: TEXTPEEK dmap_read r=%zd bytes=%s\n", dm_r, dmhex);
+    }
+    for(size_t i = 0; i < sizeof(probes) / sizeof(probes[0]); i++)
+    {
+        uint8_t code[24];
+        memset(code, 0, sizeof(code));
+        klog_printf("kstuff-ng: TEXTPEEK probe %s va=0x%lx\n",
+                    probes[i].name, (unsigned long)probes[i].va);
+        int pr = phys_copyout(code, probes[i].va, sizeof(code), dmap, cr3);
+        char hex[sizeof(code) * 2 + 1];
+        for(size_t j = 0; j < sizeof(code); j++)
+            snprintf(hex + j * 2, 3, "%02x", code[j]);
+        klog_printf("kstuff-ng: TEXTPEEK %s r=%d bytes=%s\n",
+                    probes[i].name, pr, hex);
+        usleep(50000);
+    }
+
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    klog_printf("kstuff-ng: TEXTPEEK socket fd=%d errno=%d\n", fd, errno);
+    if(fd >= 0)
+    {
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(9999);
+        sa.sin_addr.s_addr = htonl((192u << 24) | (168u << 16) | (2u << 8) | 228u);
+        int cr = connect(fd, (const struct sockaddr*)&sa, sizeof(sa));
+        klog_printf("kstuff-ng: TEXTPEEK connect r=%d errno=%d\n", cr, errno);
+        if(!cr)
+        {
+            const uint64_t text_start = kdata_base - 0xce0000;
+            const uint64_t text_size = 0xce0000;
+            char hdr[16];
+            memcpy(hdr, "K1423TXT", 8);
+            memcpy(hdr + 8, &text_size, 8);
+            int ok = diag_send_all(fd, hdr, sizeof(hdr)) ? 0 : 1;
+            static uint8_t chunk[0x8000];
+            uint64_t off = 0;
+            while(ok && off < text_size)
+            {
+                size_t n = text_size - off;
+                if(n > sizeof(chunk))
+                    n = sizeof(chunk);
+                if(phys_copyout(chunk, text_start + off, n, dmap, cr3)
+                || diag_send_all(fd, chunk, n))
+                {
+                    ok = 0;
+                    break;
+                }
+                off += n;
+                if((off & 0xfffff) == 0)
+                    klog_printf("kstuff-ng: TEXTPEEK sent 0x%lx\n", (unsigned long)off);
+            }
+            klog_printf("kstuff-ng: TEXTPEEK dump done ok=%d bytes=0x%lx\n",
+                        ok, (unsigned long)off);
+        }
+        close(fd);
+    }
+    diag_ctl_server(dmap, cr3);
+}
+#endif
 
 int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
 {
@@ -1725,9 +2421,21 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
     }
     klog_printf("kstuff-ng: kekcall ok\n");
 
+#ifdef KSTUFF_BISECT_VARIANT_A
+    /* --- ASYNC-BISECT VARIANT A: skip all copyouts/IDT/fwver. --- */
+    for(int hb = 0; hb < 30; hb++)
+    {
+        klog_printf("kstuff-ng: DIAG EARLYRET heartbeat t=%dms\n", hb*100);
+        usleep(100000);                 /* 30 * 100ms = 3s window, no kernel-exec in between */
+    }
+    klog_printf("kstuff-ng: DIAG EARLYRET survived 3s; aborting (nothing else installed)\n");
+    return 1;                           /* abort cleanly: no further kstuff install */
+    /* --- end Variant A --- */
+#endif
+
     size_t n_shellcore_patches;
     const struct shellcore_patch* shellcore_patches = get_shellcore_patches(&n_shellcore_patches);
-    LOAD_LOG("kstuff-ng: DIAG shellcore_patches n=%zu ptr=%p\n", n_shellcore_patches, (void*)shellcore_patches);
+    klog_printf("kstuff-ng: DIAG shellcore_patches n=%zu ptr=%p\n", n_shellcore_patches, (void*)shellcore_patches);
     diag_settle(120000);
     if(n_shellcore_patches && !shellcore_patches)
     {
@@ -1735,44 +2443,59 @@ int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d)
         return 1;
     }
 
-    LOAD_LOG("kstuff-ng: DIAG TSS read start: TSS(0)=0x%lx read_addr=0x%lx\n", (unsigned long)TSS(0), (unsigned long)(TSS(0)+28+4*8));
+    klog_printf("kstuff-ng: DIAG TSS read start: TSS(0)=0x%lx read_addr=0x%lx\n", (unsigned long)TSS(0), (unsigned long)(TSS(0)+28+4*8));
     diag_settle(120000);
     uint64_t percpu_ist4[NCPUS];
     for(int cpu = 0; cpu < NCPUS; cpu++)
         if(copyout(&percpu_ist4[cpu], TSS(cpu)+28+4*8, 8) != 8)
             die();
-    LOAD_LOG("kstuff-ng: DIAG TSS read ok; IDT read start: IDT=0x%lx\n", (unsigned long)IDT);
+    klog_printf("kstuff-ng: DIAG TSS read ok; IDT read start: IDT=0x%lx\n", (unsigned long)IDT);
     diag_settle(120000);
     uint64_t int1_handler;
     if(copyout(&int1_handler, IDT+16*1, 2) != 2 ||
        copyout((char*)&int1_handler + 2, IDT+16*1+6, 6) != 6)
         die();
-    LOAD_LOG("kstuff-ng: DIAG IDT int1 ok\n");
+    klog_printf("kstuff-ng: DIAG IDT int1 ok\n");
     diag_settle(120000);
     uint64_t int3_handler;
-    LOAD_LOG("kstuff-ng: DIAG int3 read start addr=0x%lx\n", (unsigned long)(IDT+16*3)); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG int3 read start addr=0x%lx\n", (unsigned long)(IDT+16*3)); diag_settle(120000);
     if(copyout(&int3_handler, IDT+16*3, 2) != 2 ||
        copyout((char*)&int3_handler + 2, IDT+16*3+6, 6) != 6)
         die();
-    LOAD_LOG("kstuff-ng: DIAG int3 ok\n"); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG int3 ok\n"); diag_settle(120000);
     uint64_t int13_handler;
-    LOAD_LOG("kstuff-ng: DIAG int13 read start addr=0x%lx\n", (unsigned long)(IDT+16*13)); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG int13 read start addr=0x%lx\n", (unsigned long)(IDT+16*13)); diag_settle(120000);
     if(copyout(&int13_handler, IDT+16*13, 2) != 2 ||
        copyout((char*)&int13_handler + 2, IDT+16*13+6, 6) != 6)
         die();
-    LOAD_LOG("kstuff-ng: DIAG int13 ok\n"); diag_settle(120000);
-    LOAD_LOG("kstuff-ng: DIAG IDT int1/3/13 read ok; getting fwver\n");
+    klog_printf("kstuff-ng: DIAG int13 ok\n"); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG IDT int1/3/13 read ok; getting fwver\n");
     uint64_t fwver = r0gdb_get_fw_version() >> 16;
-    if(!fwver)
-        die();
-    const int no_tf = r0gdb_rop_mode();
-    LOAD_LOG("kstuff-ng: DIAG fwver got (mode=%s)\n", no_tf ? "no-TF" : "TF"); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG fwver got\n"); diag_settle(120000);
 
-    LOAD_LOG("kstuff-ng: DIAG fwver=0x%lx; entering CFI/int3-hook setup\n", (unsigned long)fwver);
-    LOAD_LOG("kstuff-ng: DIAG H1 past-fwver (pipe fix held)\n"); diag_settle(120000);
+#ifdef KSTUFF_BISECT_VARIANT_B
+    /* --- VARIANT B: full copyout sequence ran (arms the bug); now RESET the pipe
+     * to the empty state copyin uses (cnt=0), clearing the dangling kernel buffer
+     * ptr that a later callout dereferences. If we survive the heartbeat -> fix. --- */
+    {
+        extern uint64_t rpipe;
+        extern int kwrite20(uint64_t, uint64_t, uint64_t, uint32_t);
+        kwrite20(rpipe, 0, 0x4000000000000000, 0);   /* cnt=0, empty */
+        klog_printf("kstuff-ng: DIAG VARB pipe reset done; heartbeat\n");
+        usleep(120000);
+        for(int hb = 0; hb < 30; hb++)
+        {
+            klog_printf("kstuff-ng: DIAG VARB heartbeat t=%dms\n", hb*100);
+            usleep(100000);
+        }
+        klog_printf("kstuff-ng: DIAG VARB survived 3s after pipe reset -> FIX CONFIRMED\n");
+        return 1;
+    }
+#endif
+    klog_printf("kstuff-ng: DIAG fwver=0x%lx; entering CFI/int3-hook setup\n", (unsigned long)fwver);
+    klog_printf("kstuff-ng: DIAG H1 past-fwver (pipe fix held)\n"); diag_settle(120000);
 
-#if defined(USE_INT3_SYSCALL_HOOK)
-if (fwver < 0x1400) {
+#ifdef USE_INT3_SYSCALL_HOOK
     int is_kit = sceKernelIsTestKit() || sceKernelIsDevKit();
     // this jmp to int3 exists because sony fills certain functions with int3 depending on the console type
     // retails have the most of these redacted functions, testkits less, devkits even less, presumably "DevKit Intdev" has none
@@ -1785,6 +2508,7 @@ if (fwver < 0x1400) {
         offsets.syscall_cfi_table_jmp_int3 = r0gdb_find_syscall_cfi_table_jmp_int3_addr();
         if (offsets.syscall_cfi_table_jmp_int3 == 0 || offsets.syscall_cfi_table_jmp_int3 == kdata_base)
             die();
+
         // from the 1 fw i checked, everything redacted on kits is also redacted on retails
         // so kit offsets should work on retails, but to be safe, in case this changes in the future
         // only report the offset if from a retail console
@@ -1797,7 +2521,6 @@ if (fwver < 0x1400) {
                    (unsigned long long)delta);
         }
     }
-}
 #endif
 
 #if KSTUFF_RIK_PROBE
@@ -1811,22 +2534,23 @@ if (fwver < 0x1400) {
        debug-IDT handler + set_trace + a getpid trampoline, so a crash here can
        be malloc's address OR the trace/sysent path. Print the absolutized
        offsets and isolate the first call from the rest. */
-    LOAD_LOG("kstuff-ng: DIAG H2 kmalloc loop start; kdata_base=0x%lx malloc=0x%lx M_something=0x%lx sysents=0x%lx idt=0x%lx\n",
+    klog_printf("kstuff-ng: DIAG H2 kmalloc loop start; kdata_base=0x%lx malloc=0x%lx M_something=0x%lx sysents=0x%lx idt=0x%lx\n",
         (unsigned long)kdata_base, (unsigned long)offsets.malloc, (unsigned long)offsets.M_something,
         (unsigned long)offsets.sysents, (unsigned long)offsets.idt); diag_settle(150000);
-    LOAD_LOG("kstuff-ng: DIAG H2a calling first r0gdb_kmalloc(0x100)\n"); diag_settle(150000);
+    klog_printf("kstuff-ng: DIAG H2a calling first r0gdb_kmalloc(0x100)\n"); diag_settle(150000);
+    const uint64_t diag_h2_t0 = diag_now_ms();
     uint64_t first_kmalloc = r0gdb_kmalloc(0x100);
-    LOAD_LOG("kstuff-ng: DIAG H2b first r0gdb_kmalloc returned 0x%lx\n", (unsigned long)first_kmalloc); diag_settle(150000);
+    klog_printf("kstuff-ng: DIAG H2b first r0gdb_kmalloc returned 0x%lx\n", (unsigned long)first_kmalloc); diag_settle(150000);
     for(int i = 2; i < 0x300; i += 2)
     {
         r0gdb_kmalloc(0x100);
-        if((i % 64) == 0) { LOAD_LOG("kstuff-ng: DIAG H2loop i=%d ok\n", i); diag_settle(20000); }
+        if((i % 64) == 0) { klog_printf("kstuff-ng: DIAG H2loop i=%d ok\n", i); diag_settle(20000); }
     }
-    LOAD_LOG("kstuff-ng: DIAG H3 kmalloc loop done\n"); diag_settle(120000);
-    load_stamp("kernel allocator warm");
+    klog_printf("kstuff-ng: DIAG H3 kmalloc loop done ms=%lu\n",
+                (unsigned long)(diag_now_ms() - diag_h2_t0)); diag_settle(120000);
     kmalloc_add_block(KMALLOC_CHUNK_SIZE);
     uint64_t comparison_table_base = (uint64_t)kmalloc(131072);
-    LOAD_LOG("kstuff-ng: DIAG H4 comparison_table alloc ok\n"); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG H4 comparison_table alloc ok\n"); diag_settle(120000);
     uint64_t comparison_table = ((comparison_table_base - 1) | 65535) + 1;
     uint8_t* comparison_table_data = mmap(0, 65536, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0);
     if(comparison_table_data == MAP_FAILED)
@@ -1836,7 +2560,7 @@ if (fwver < 0x1400) {
             comparison_table_data[256*i+j] = 8*(1+(i>j)-(i<j));
     /* Keep each write within the known working 4 KiB pipe transfer limit. */
     copyin_chunks_or_die(comparison_table, comparison_table_data, 65536, 0x1000);
-    LOAD_LOG("kstuff-ng: DIAG H5 comparison_table copyin ok\n"); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG H5 comparison_table copyin ok\n"); diag_settle(120000);
     munmap(comparison_table_data, 65536);
     uint64_t shared_area_kernel;
     if(comparison_table - comparison_table_base > SHARED_AREA_SIZE)
@@ -1844,7 +2568,9 @@ if (fwver < 0x1400) {
     else
         shared_area_kernel = comparison_table + 65536;
     kmemzero((void*)shared_area_kernel, SHARED_AREA_SIZE);
+#if KSTUFF_KELF_NO_TF
     kstuff_shared_area_kernel = shared_area_kernel;
+#endif
     const size_t shadow_size = KSTUFF_FPKG_RESUME_MAX_CONTEXTS
                             * KSTUFF_FPKG_RESUME_CONTEXT_SIZE;
     uint64_t shadow_kernel = (uint64_t)kmalloc(shadow_size);
@@ -1861,12 +2587,16 @@ if (fwver < 0x1400) {
         die();
     uint64_t kernel_dmap = get_dmap_base();
     uint64_t kernel_cr3 = r0gdb_read_cr3();
-    LOAD_LOG("kstuff-ng: DIAG H6 dmap=0x%lx cr3=0x%lx\n", (unsigned long)kernel_dmap, (unsigned long)kernel_cr3); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG H6 dmap=0x%lx cr3=0x%lx\n", (unsigned long)kernel_dmap, (unsigned long)kernel_cr3); diag_settle(120000);
+#if KSTUFF_DIAG_TEXTDUMP
+    diag_text_dump(kernel_dmap, kernel_cr3);
+    return 1;
+#endif
     uint64_t uelf_pml4 = find_empty_pml4_index(0);
     uint64_t dmem_pml4 = find_empty_pml4_index(1);
     if(uelf_pml4 == UINT64_MAX || dmem_pml4 == UINT64_MAX)
         die();
-    LOAD_LOG("kstuff-ng: DIAG H7 pml4 slots uelf=%lu dmem=%lu\n", (unsigned long)uelf_pml4, (unsigned long)dmem_pml4); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG H7 pml4 slots uelf=%lu dmem=%lu\n", (unsigned long)uelf_pml4, (unsigned long)dmem_pml4); diag_settle(120000);
     uint64_t uelf_virt_base = (uelf_pml4 << 39) | (-1ull << 48);
     uint64_t dmem_virt_base = (dmem_pml4 << 39) | (-1ull << 48);
     uint64_t shared_area_user = uelf_virt_base + UELF_SHARED_AREA_OFFSET;
@@ -1887,8 +2617,11 @@ if (fwver < 0x1400) {
         ".uelf_cr3"+zero,
         ".uelf_entry"+zero,
         ".fwver"+zero,
+#if KSTUFF_KELF_NO_TF
         "savectx_cr0"+zero,
         "resumectx_cr3"+zero,
+        "diag_marker_kernel"+zero,
+#endif
 #define KDATA_OFFSET(x) (#x)+zero,
 #define ABSOLUTE_OFFSET(x) (#x)+zero,
 #define OPTIONAL_KDATA_OFFSET(x) (#x)+zero,
@@ -1914,9 +2647,12 @@ if (fwver < 0x1400) {
         0x1235,                // .uelf_cr3
         0x1236,                // .uelf_entry
         fwver,                 // .fwver
-        // savectx/resumectx sit in the entry region whose layout matches across 14.xx (unused on <14.00).
-        no_tf ? kdata_base - 0xa95c0d : 0, // savectx_cr0
-        no_tf ? kdata_base - 0xa95a28 : 0, // resumectx_cr3
+#if KSTUFF_KELF_NO_TF
+        // savectx/resumectx sit in the entry region whose layout matches across 14.xx.
+        kdata_base - 0xa95c0d, // savectx_cr0
+        kdata_base - 0xa95a28, // resumectx_cr3
+        shared_area_kernel + offsetof(struct shared_area_layout, diag_marker),
+#endif
 #define KDATA_OFFSET(x) offsets.x,
 #define ABSOLUTE_OFFSET(x) offsets.x,
 #define OPTIONAL_KDATA_OFFSET(x) offsets.x,
@@ -1927,7 +2663,7 @@ if (fwver < 0x1400) {
         0,
     };
     size_t pcpu_idx, uelf_cr3_idx, uelf_entry_idx, ist_errc_idx, ist_noerrc_idx, ist4_idx, tss_idx;
-    for(size_t i = 0; symbols[i]; i++)
+    for(size_t i = 0; values[i]; i++)
         switch(values[i])
         {
         case 0x1234: pcpu_idx = i; break;
@@ -1938,11 +2674,11 @@ if (fwver < 0x1400) {
         case 0x1239: ist4_idx = i; break;
         case 0x123a: tss_idx = i; break;
         }
-    load_stamp("kernel tables ready");
     uint64_t uelf_bases[NCPUS];
     uint64_t kelf_bases[NCPUS];
     uint64_t kelf_entries[NCPUS];
     uint64_t uelf_cr3s[NCPUS];
+    const uint64_t diag_h8_t0 = diag_now_ms();
     for(int cpu = 0; cpu < NCPUS; cpu++)
     {
         values[pcpu_idx] = PCPU(cpu, fwver);
@@ -1962,7 +2698,7 @@ if (fwver < 0x1400) {
         values[uelf_entry_idx] = (uintptr_t)uelf_entry - (uintptr_t)uelf_base[0] + uelf_virt_base;
         void* entry = 0;
         void* base[2] = {0};
-        char* kelf = load_kelf(no_tf ? kek_notf : kek, symbols, values, base, &entry, 0);
+        char* kelf = load_kelf(kek, symbols, values, base, &entry, 0);
         build_uelf_cr3(uelf_cr3, uelf_base, uelf_virt_base, dmem_virt_base,
                        shared_area_kernel, shared_area_user,
                        kernel_dmap, kernel_cr3);
@@ -1970,11 +2706,11 @@ if (fwver < 0x1400) {
         kelf_bases[cpu] = (uint64_t)kelf;
         kelf_entries[cpu] = (uint64_t)entry;
     }
-    LOAD_LOG("kstuff-ng: DIAG H8 kelf/uelf built for all cpus; installing IDT/TSS hooks\n"); diag_settle(120000);
-    load_stamp("per-cpu images built");
-    if(no_tf)
+    klog_printf("kstuff-ng: DIAG H8 kelf/uelf built for all cpus ms=%lu; installing IDT/TSS hooks\n",
+                (unsigned long)(diag_now_ms() - diag_h8_t0)); diag_settle(120000);
+#if KSTUFF_KELF_NO_TF
+    // Sysent copies, the ShellCore sysentvec and later fpkg state are all allocated after the hooks go in; make sure one block holds them.
     {
-        // Sysent copies, the ShellCore sysentvec and later fpkg state are all allocated after the hooks go in; make sure one block holds them.
         int room = 0;
         for(int i = 0; i < KMALLOC_SLOTS; i += 2)
             if(mem_blocks[i + 1] - mem_blocks[i] >= KMALLOC_CHUNK_SIZE / 2)
@@ -1983,23 +2719,17 @@ if (fwver < 0x1400) {
             kmalloc_add_block(KMALLOC_CHUNK_SIZE);
         kmalloc_pool_frozen = 1;
     }
-    if(!no_tf)
+#endif
+    if(!r0gdb_rop_mode())
         r0gdb_wrmsr(0xc0000084, r0gdb_rdmsr(0xc0000084) | 0x100);
 
     uint64_t iret = offsets.doreti_iret;
     kmemcpy((char*)(IDT+16*2), (char*)&iret, 2);
     kmemcpy((char*)(IDT+16*2+6), (char*)&iret+2, 6);
 
-    // Install the per-CPU IST stack pointers BEFORE repointing the global IDT
-    // gates. The IDT is global, so a gate flip takes effect on every CPU at
-    // once, but each CPU's IST stacks are written one at a time; flipping the
-    // gates first opens a window where a #GP on another CPU vectors into KELF
-    // while that CPU's TSS IST3 still holds r0gdb's gadget stack -> KELF runs
-    // on the wrong stack -> panic (hit intermittently on a busy/HEN console).
-    // Loading the KELF stacks early is inert: stock #GP does not use IST3 (an
-    // earlier r0gdb_setup already repointed TSS IST3 and the system kept
-    // running), and #DB/#BP cannot fire in-kernel during this window. Once
-    // every CPU's IST is set, the gate flip has no stale-stack window.
+    // Arm every CPU's TSS IST stacks before repointing the global IDT gates.
+    // Otherwise a fault on another CPU can enter KELF while its TSS still
+    // holds the previous stack, panicking on a busy console.
     for(int cpu = 0; cpu < NCPUS; cpu++)
     {
         uint64_t entry = kelf_entries[cpu];
@@ -2024,7 +2754,7 @@ if (fwver < 0x1400) {
     kmemcpy((char*)IDT+16*3+4, &(uint8_t){INT3_IST_INDEX}, 1);
 #endif
 
-    LOAD_LOG("kstuff-ng: DIAG H9 IDT/TSS hooks installed (int1/int13%s)\n",
+    klog_printf("kstuff-ng: DIAG H9 IDT/TSS hooks installed (int1/int13%s)\n",
 #ifdef USE_INT3_SYSCALL_HOOK
         "/int3"
 #else
@@ -2032,40 +2762,58 @@ if (fwver < 0x1400) {
 #endif
     ); diag_settle(120000);
 
-    if(no_tf)
+#if KSTUFF_KELF_NO_TF
+    // A user int3 goes through KELF (CR3 swaps) and UELF without touching the syscall-table hook, so it splits a KELF fault from a bad jmp_int3.
     {
-        // A user int3 goes through KELF (CR3 swaps) and UELF without touching the syscall-table hook, so it splits a KELF fault from a bad jmp_int3.
         struct sigaction trap_sa = {0};
         trap_sa.sa_handler = kelf_test_trap;
         sigaction(SIGTRAP, &trap_sa, 0);
-        LOAD_LOG("kstuff-ng: DIAG H9a user int3 through kelf/uelf\n"); diag_settle(120000);
+#if KSTUFF_DIAG_MARKERS
+        diag_watch_addr = shared_area_kernel
+                        + offsetof(struct shared_area_layout, diag_marker);
+        uint64_t diag_seed = 0xdead0001;
+        if(copyin(diag_watch_addr, &diag_seed, 8) != 8)
+            klog_printf("kstuff-ng: DIAG H9s seed copyin failed\n");
+        diag_watch_go = 0;
+        diag_watch_stop = 0;
+        pthread_t diag_watch_td;
+        int diag_watch_rc = pthread_create(&diag_watch_td, 0, diag_watch_fn, 0);
+        klog_printf("kstuff-ng: DIAG H9w watcher rc=%d addr=0x%lx\n",
+                    diag_watch_rc, (unsigned long)diag_watch_addr); usleep(50000);
+        diag_watch_go = 1;
+        usleep(200000);
+#endif
+        klog_printf("kstuff-ng: DIAG H9a user int3 through kelf/uelf\n"); diag_settle(120000);
         __asm__ volatile("int3");
-        LOAD_LOG("kstuff-ng: DIAG H9b user int3 came back, SIGTRAP seen=%d\n", kelf_test_traps); diag_settle(120000);
+#if KSTUFF_DIAG_MARKERS
+        diag_watch_stop = 1;
+        if(!diag_watch_rc)
+            pthread_join(diag_watch_td, 0);
+        diag_watch_go = 0;
+#endif
+        klog_printf("kstuff-ng: DIAG H9b user int3 came back, SIGTRAP seen=%d\n", kelf_test_traps); diag_settle(120000);
     }
+#endif
 
     //kmemzero((char*)(IDT+16*1), 16);
 
 #ifdef USE_INT3_SYSCALL_HOOK
-    // On 14.xx no-TF, hooks that arm kernel debug-register breakpoints cannot be used (kernel #DB never returns).
-    // Only getppid (kekcall), mprotect (max_prot), execve (no-TF ASLR 0x400000 on 14.22-14.42),
-    // and ShellCore's nmount/unmount/ioctl (P2/userland) run there.
-    static const int syscalls_to_hook_for_ps4_notf[] = {
-        SYS_execve,
-        SYS_getppid,
-        SYS_mprotect
-    };
-    static const int syscalls_to_hook_for_ps5_notf[] = {
-        SYS_execve,
-        SYS_getppid,
-        SYS_mprotect
-    };
-    static const int extra_syscalls_to_hook_for_shellcore_notf[] = {
-        SYS_nmount,
-        SYS_unmount,
-        SYS_ioctl
-    };
-
-    static const int syscalls_to_hook_for_ps4_tf[] = {
+#if KSTUFF_KELF_NO_TF
+    // mprotect is widened at syscall entry in UELF (no debug-register watchpoint on 14.xx); other hooks still arm #DB and stay off.
+    // execve is hooked so the app wire bit is set at syscall entry (no DR aslr_fix trap on 14.xx).
+    static const int syscalls_to_hook_for_ps4[] = { SYS_getppid, SYS_mprotect, SYS_execve };
+    static const int syscalls_to_hook_for_ps5[] = { SYS_getppid, SYS_mprotect, SYS_execve };
+#if KSTUFF_FPKG_P2
+    // FPKG nmount arms the SblPfs:sx poison and its exit frame disarms it; ioctl emulates npdrm in UELF.
+    static const int extra_syscalls_to_hook_for_shellcore[] = { SYS_getppid, SYS_nmount, SYS_unmount, SYS_ioctl };
+#else
+    static const int extra_syscalls_to_hook_for_shellcore[] = { SYS_getppid, SYS_ioctl };
+#endif
+    static const int num_syscalls_to_hook_for_ps4 = sizeof(syscalls_to_hook_for_ps4) / sizeof(syscalls_to_hook_for_ps4[0]);
+    static const int num_syscalls_to_hook_for_ps5 = sizeof(syscalls_to_hook_for_ps5) / sizeof(syscalls_to_hook_for_ps5[0]);
+    static const int num_extra_syscalls_to_hook_for_shellcore = sizeof(extra_syscalls_to_hook_for_shellcore) / sizeof(extra_syscalls_to_hook_for_shellcore[0]);
+#else
+    static const int syscalls_to_hook_for_ps4[] = {
         SYS_execve,
         SYS_dynlib_load_prx,
         SYS_get_self_auth_info,
@@ -2073,7 +2821,9 @@ if (fwver < 0x1400) {
         SYS_getppid,
         SYS_mprotect
     };
-    static const int syscalls_to_hook_for_ps5_tf[] = {
+    static const int num_syscalls_to_hook_for_ps4 = sizeof(syscalls_to_hook_for_ps4) / sizeof(syscalls_to_hook_for_ps4[0]);
+
+    static const int syscalls_to_hook_for_ps5[] = {
         SYS_execve,
         SYS_dynlib_load_prx,
         SYS_get_self_auth_info,
@@ -2083,29 +2833,19 @@ if (fwver < 0x1400) {
         SYS_mprotect,
         SYS_mdbg_call
     };
+    static const int num_syscalls_to_hook_for_ps5 = sizeof(syscalls_to_hook_for_ps5) / sizeof(syscalls_to_hook_for_ps5[0]);
+
     // Package mount interception is scoped to ShellCore. The four public
     // sceFs*GamePkg/sceFs*PprPkg wrappers further gate the individual calls.
     // ioctl is likewise only used by ShellCore's npdrm hook.
-    static const int extra_syscalls_to_hook_for_shellcore_tf[] = {
+    // TODO: handle npdrm hook in userland?
+    static const int extra_syscalls_to_hook_for_shellcore[] = {
         SYS_ioctl,
         SYS_nmount,
         SYS_unmount
     };
-
-    const int* syscalls_to_hook_for_ps4 = no_tf ? syscalls_to_hook_for_ps4_notf : syscalls_to_hook_for_ps4_tf;
-    const int num_syscalls_to_hook_for_ps4 = no_tf
-        ? (int)(sizeof(syscalls_to_hook_for_ps4_notf) / sizeof(syscalls_to_hook_for_ps4_notf[0]))
-        : (int)(sizeof(syscalls_to_hook_for_ps4_tf) / sizeof(syscalls_to_hook_for_ps4_tf[0]));
-    const int* syscalls_to_hook_for_ps5 = no_tf ? syscalls_to_hook_for_ps5_notf : syscalls_to_hook_for_ps5_tf;
-    const int num_syscalls_to_hook_for_ps5 = no_tf
-        ? (int)(sizeof(syscalls_to_hook_for_ps5_notf) / sizeof(syscalls_to_hook_for_ps5_notf[0]))
-        : (int)(sizeof(syscalls_to_hook_for_ps5_tf) / sizeof(syscalls_to_hook_for_ps5_tf[0]));
-    const int* extra_syscalls_to_hook_for_shellcore = no_tf
-        ? extra_syscalls_to_hook_for_shellcore_notf
-        : extra_syscalls_to_hook_for_shellcore_tf;
-    const int num_extra_syscalls_to_hook_for_shellcore = no_tf
-        ? (int)(sizeof(extra_syscalls_to_hook_for_shellcore_notf) / sizeof(extra_syscalls_to_hook_for_shellcore_notf[0]))
-        : (int)(sizeof(extra_syscalls_to_hook_for_shellcore_tf) / sizeof(extra_syscalls_to_hook_for_shellcore_tf[0]));
+    static const int num_extra_syscalls_to_hook_for_shellcore = sizeof(extra_syscalls_to_hook_for_shellcore) / sizeof(extra_syscalls_to_hook_for_shellcore[0]);
+#endif
 
     int ps4_sv_table_size = ((int)kread8(offsets.sysentvec_ps4)) * sizeof(struct sysent);
     int ps5_sv_table_size = ((int)kread8(offsets.sysentvec)) * sizeof(struct sysent);
@@ -2141,7 +2881,7 @@ if (fwver < 0x1400) {
         *((uint64_t*)(shellcore_ps5_sv_table + sizeof(struct sysent) * syscall + __builtin_offsetof(struct sysent, sy_call))) = offsets.syscall_cfi_table_jmp_int3;
     }
 
-    LOAD_LOG("kstuff-ng: DIAG H10 sysent tables copied+patched (ps4=%d ps5=%d bytes, jmp_int3=0x%lx)\n",
+    klog_printf("kstuff-ng: DIAG H10 sysent tables copied+patched (ps4=%d ps5=%d bytes, jmp_int3=0x%lx)\n",
         ps4_sv_table_size, ps5_sv_table_size, (unsigned long)offsets.syscall_cfi_table_jmp_int3); diag_settle(120000);
 
     uint64_t fake_ps4_sv_table = (uint64_t)kmalloc(ps4_sv_table_size);
@@ -2160,14 +2900,14 @@ if (fwver < 0x1400) {
     munmap(ps5_sv_table, ps5_sv_table_size);
     munmap(shellcore_ps5_sv_table, ps5_sv_table_size);
 
-    LOAD_LOG("kstuff-ng: DIAG H11 fake sysent tables in kernel; swapping sysentvec (hooks go live)\n"); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG H11 fake sysent tables in kernel; swapping sysentvec (hooks go live)\n"); diag_settle(120000);
     if(copyin(offsets.sysentvec_ps4 + sv_table, &fake_ps4_sv_table, 8) != 8 ||
        copyin(offsets.sysentvec + sv_table, &fake_ps5_sv_table, 8) != 8)
         die();
-    LOAD_LOG("kstuff-ng: DIAG H12 sysentvec swapped; calling hooked getppid\n"); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG H12 sysentvec swapped; calling hooked getppid\n"); diag_settle(120000);
     // getppid is hooked, so this drives our own syscall through jmp_int3 -> kelf int3 -> uelf and back.
     int hooked_ppid = getppid();
-    LOAD_LOG("kstuff-ng: DIAG H13 hooked getppid returned %d\n", hooked_ppid); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG H13 hooked getppid returned %d\n", hooked_ppid); diag_settle(120000);
 
     char* fake_shellcore_sysentvec = mmap(0, 0x500, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANON, -1, 0); // not actual size
     if (fake_shellcore_sysentvec == MAP_FAILED)
@@ -2192,37 +2932,16 @@ if (fwver < 0x1400) {
 
     if(copyin(shellcore_proc + offsets.p_sysent, &fake_sysentvec_for_shellcore, 8) != 8)
         die();
-    LOAD_LOG("kstuff-ng: DIAG H14 shellcore sysentvec swapped (pid %d)\n", shellcore_pid); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG H14 shellcore sysentvec swapped (pid %d)\n", shellcore_pid); diag_settle(120000);
 #else
     copyin(offsets.sysentvec + 14, &(const uint16_t[1]){0xdeb7}, 2); //native sysentvec
     copyin(offsets.sysentvec_ps4 + 14, &(const uint16_t[1]){0xdeb7}, 2); //ps4 sysentvec
 #endif
-    if(no_tf)
-    {
-        // no-TF now has a ret-terminated CR0/FPU chain (the same one verifySuperBlock's key derivation already uses), so the FPKG crypto #GP hook can be armed here too.
-        uint64_t xts_slot = offsets.crypt_singleton_array + 11*8 + 2*8;
-        uint64_t hmac_slot = offsets.crypt_singleton_array + 11*8 + 9*8;
-        uint64_t xts = kread8(xts_slot);
-        uint64_t hmac = kread8(hmac_slot);
-        int crypt_ok = (xts >> 48) == 0xffff && (hmac >> 48) == 0xffff;
-        if(crypt_ok)
-        {
-            copyin(xts_slot + 6, &(const uint16_t[1]){0xdeb7}, 2); //crypt xts
-            copyin(hmac_slot + 6, &(const uint16_t[1]){0xdeb7}, 2); //crypt hmac
-            LOAD_LOG("kstuff-ng: DIAG H15 crypt singletons poisoned (no-TF) xts=0x%lx hmac=0x%lx\n",
-                        (unsigned long)xts, (unsigned long)hmac);
-        }
-        else
-            LOAD_LOG("kstuff-ng: DIAG H15 crypt poison skipped (no-TF) unexpected slots xts=0x%lx hmac=0x%lx\n",
-                        (unsigned long)xts, (unsigned long)hmac);
-        diag_settle(120000);
-    }
-    else
-    {
-        copyin(offsets.crypt_singleton_array + 11*8 + 2*8 + 6, &(const uint16_t[1]){0xdeb7}, 2); //crypt xts
-        copyin(offsets.crypt_singleton_array + 11*8 + 9*8 + 6, &(const uint16_t[1]){0xdeb7}, 2); //crypt hmac
-        LOAD_LOG("kstuff-ng: DIAG H15 crypt singletons poisoned (#GP hooks live)\n"); diag_settle(120000);
-    }
+    // Crypt singleton poisoning routes fake-key XTS/HMAC requests to the UELF
+    // #GP handler; the no-TF CR0 chain lets it enter FPU state to emulate them.
+    copyin(offsets.crypt_singleton_array + 11*8 + 2*8 + 6, &(const uint16_t[1]){0xdeb7}, 2); //crypt xts
+    copyin(offsets.crypt_singleton_array + 11*8 + 9*8 + 6, &(const uint16_t[1]){0xdeb7}, 2); //crypt hmac
+    klog_printf("kstuff-ng: DIAG H15 crypt singletons poisoned (#GP hooks live)\n"); diag_settle(120000);
 
     // Restore the regular SIGTRAP handler after r0gdb tracing.
     struct sigaction sa;
@@ -2231,12 +2950,11 @@ if (fwver < 0x1400) {
 
     copyin(IDT+16*9+5, "\x8e", 1);
     copyin(IDT+16*179+5, "\x8e", 1);
-    LOAD_LOG("kstuff-ng: DIAG H16 int9/int179 gates closed to userland; shellcore patches next\n"); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG H16 int9/int179 gates closed to userland; shellcore patches next\n"); diag_settle(120000);
 
-    load_stamp("kernel hooks live");
 #if KSTUFF_DIAG_SKIP_SHELLCORE
     // Leaves only the kernel hooks live, to measure their stability apart from the ShellCore patch set.
-    LOAD_LOG("kstuff-ng: DIAG H17 skipping shellcore patches; hooks live, exiting\n"); diag_settle(120000);
+    klog_printf("kstuff-ng: DIAG H17 skipping shellcore patches; hooks live, exiting\n"); diag_settle(120000);
     shellcore_patches = 0;
 #endif
     if (shellcore_patches)
@@ -2250,242 +2968,251 @@ if (fwver < 0x1400) {
         }
     }
 
-    load_stamp("shellcore patched");
     const char *console_type = sceKernelIsDevKit() ? "Devkit" : 
                                sceKernelIsTestKit() ? "Testkit" : 
                                "Retail";
 
-    if(no_tf)
+#if KSTUFF_KELF_NO_TF
     {
+        // SblPfs:sx guards every PFS key call (verifyImage, SetKeys, ClearKey); same .data offset on 14.00 and 14.22.
+        uint64_t lock = kdata_base + 0x2091250;
+        uint64_t word = kread8(lock + 0x18);
+        uint64_t poison = KSTUFF_GP_PROBE_POISON;
+        uint64_t gp_lock = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, gp_probe.lock);
+        // The offset comes from the 14.00 dump; on a firmware with a different .data layout this word belongs to something else, so prove it is the adaptive "SblPfs:sx".
+        uint64_t name = kread8(lock);
+        int lock_ok = name >= kdata_base && name < kdata_base + 0x2800000
+                   && kread8(name) == 0x733a7366506c6253ull /* "SblPfs:s" */
+                   && (kread8(name + 8) & 0xffff) == 0x0078 /* "x\0" */
+                   && !(kread8(lock + 8) & 0x10)
+                   && (word == 1 || (word >> 48) == 0xffff);
+        if(!lock_ok)
         {
-            // SblPfs:sx guards every PFS key call (verifyImage, SetKeys, ClearKey); same .data offset on 14.00 and 14.22.
-            uint64_t lock = kdata_base + 0x2091250;
-            uint64_t word = kread8(lock + 0x18);
-            uint64_t gp_lock = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, gp_probe.lock);
-            // The offset comes from the 14.00 dump; on a firmware with a different .data layout this word belongs to something else, so prove it is the adaptive "SblPfs:sx".
-            uint64_t name = kread8(lock);
-            int lock_ok = name >= kdata_base && name < kdata_base + 0x2800000
-                       && kread8(name) == 0x733a7366506c6253ull /* "SblPfs:s" */
-                       && (kread8(name + 8) & 0xffff) == 0x0078 /* "x\0" */
-                       && !(kread8(lock + 8) & 0x10)
-                       && (word == 1 || (word >> 48) == 0xffff);
-            if(!lock_ok)
-            {
-                klog_printf("kstuff-ng: DIAG SblPfs:sx not found at kdata+0x2091250 (name=0x%lx word=0x%lx); P2 hooks off\n",
-                    (unsigned long)name, (unsigned long)word);
-                lock = 0;
-            }
-            // P2 plants the poison only while an FPKG nmount is in flight, so just publish the lock to UELF.
-            if(lock)
-            {
-                if(copyin(gp_lock, &lock, 8) == 8)
-                    klog_printf("kstuff-ng: DIAG FPKG P2 lock SblPfs:sx 0x%lx (armed per nmount)\n", (unsigned long)lock);
-                else
-                    klog_printf("kstuff-ng: DIAG FPKG P2 lock publish failed\n");
-            }
-            // get_xts_index/get_cmac_index allocate from the bitmap at "kms"+0x88 under this sx; the 14.00 .data dump has it 0x10 below 14.22's lea target.
-            static const uint64_t kms_offsets[] = { 0x2821968, 0x2821978 };
-            uint64_t kms = 0;
-            for(size_t i = 0; i < sizeof(kms_offsets) / sizeof(kms_offsets[0]) && !kms; i++)
-            {
-                uint64_t candidate = kdata_base + kms_offsets[i];
-                uint64_t cand_name = kread8(candidate);
-                uint64_t owner = kread8(candidate + 0x18);
-                // Indices 0..0x6f are never free (put rejects them), which pins the bitmap offset too.
-                // 14.22 keeps the "kms" literal at kdata+0x642289; staying inside the image never reads an unmapped page.
-                if(cand_name >= kdata_base && cand_name < kdata_base + 0x2800000
-                && (kread8(cand_name) & 0xffffffff) == 0x00736d6b /* "kms\0" */
-                && !(kread8(candidate + 8) & 0x10) /* adaptive: owner-spin reads the poisoned owner */
-                && (owner == 1 || (owner >> 48) == 0xffff)
-                && kread8(candidate + 0x88) == 0
-                && !(kread8(candidate + 0x90) & 0xffffffffffffull))
-                    kms = candidate;
-            }
-            uint64_t idx_lock = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, gp_probe.idx_lock);
-            if(kms && copyin(idx_lock, &kms, 8) == 8)
-                klog_printf("kstuff-ng: DIAG FPKG P2 index lock kms 0x%lx (kdata+0x%lx) bitmap[3]=0x%lx [4]=0x%lx\n",
-                            (unsigned long)kms, (unsigned long)(kms - kdata_base),
-                            (unsigned long)kread8(kms + 0xa0), (unsigned long)kread8(kms + 0xa8));
-            else
-                klog_printf("kstuff-ng: DIAG FPKG P2 index lock not found; get/put index hooks off\n");
+            klog_printf("kstuff-ng: DIAG SblPfs:sx not found at kdata+0x2091250 (name=0x%lx word=0x%lx); P2 hooks off\n",
+                (unsigned long)name, (unsigned long)word);
+            lock = 0;
         }
+#if KSTUFF_FPKG_P2
+        // P2 plants the poison only while an FPKG nmount is in flight, so just publish the lock to UELF.
+        (void)poison;
+        if(lock && copyin(gp_lock, &lock, 8) == 8)
+            klog_printf("kstuff-ng: DIAG FPKG P2 lock SblPfs:sx 0x%lx (armed per nmount)\n", (unsigned long)lock);
+        else
+            klog_printf("kstuff-ng: DIAG FPKG P2 lock publish failed\n");
+        // get_xts_index/get_cmac_index allocate from the bitmap at "kms"+0x88 under this sx; the 14.00 .data dump has it 0x10 below 14.22's lea target.
+        static const uint64_t kms_offsets[] = { 0x2821968, 0x2821978 };
+        uint64_t kms = 0;
+        for(size_t i = 0; i < sizeof(kms_offsets) / sizeof(kms_offsets[0]) && !kms; i++)
         {
-            // "auth sm sx" brackets every authmgr SAMU call; same .data offset on 14.00 and 14.22, so prove name and class before UELF trusts it.
-            uint64_t lock = kdata_base + 0x20a4648;
-            uint64_t name = kread8(lock);
-            uint64_t word = kread8(lock + 0x18);
-            uint64_t p3 = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fself_p3);
-            // fake_state is zero (TDS_INACTIVE): an owner whose td_state sits there is "not running", so sx_xlock sleeps on it instead of spinning.
-            uint64_t fake_state = (p3 + __builtin_offsetof(struct kstuff_fself_p3, fake_state) + 15) & ~15ull;
-            // Mailbox handle loaded by every authmgr call site, stack-protector guard sx_xlock copies to [rbp-0x30], shadow sx, fake owner.
-            uint64_t addrs[4] = { kdata_base + 0xdec490, kdata_base + 0x2c6c310,
-                                  p3 + __builtin_offsetof(struct kstuff_fself_p3, shadow), fake_state - 0x400 };
-            uint64_t handle = kread8(addrs[0]);
-            // Same name and class as the real lock (adaptive, recursion 0), and open (1) until UELF first takes the real one.
-            struct kstuff_fself_p3_sx shadow = { name, (uint32_t)kread8(lock + 8), 0, 0, 1 };
-            int lock_ok = fwver >= 0x1400
-                       && name >= kdata_base && name < kdata_base + 0x2800000
-                       && kread8(name) == 0x206d732068747561ull /* "auth sm " */
-                       && (kread8(name + 8) & 0xffffff) == 0x007873 /* "sx\0" */
-                       && (uint32_t)kread8(lock + 8) == 0x2330000
-                       && (word == 1 || (word >> 48) == 0xffff)
-                       && handle && handle < 0x100 && kread8(addrs[1]);
-            if(lock_ok
-            && copyin(addrs[2], &shadow, sizeof(shadow)) == sizeof(shadow)
-            && copyin(p3 + __builtin_offsetof(struct kstuff_fself_p3, mailbox_handle), addrs, sizeof(addrs)) == sizeof(addrs)
-            && copyin(p3 + __builtin_offsetof(struct kstuff_fself_p3, lock), &lock, 8) == 8)
-            {
-                // Every UELF entry plants the poison on a free word, and getppid is hooked.
-                (void)getppid();
-                klog_printf("kstuff-ng: DIAG FSELF P3 lock auth sm sx 0x%lx handle=%lu word=0x%lx (always armed)\n",
-                            (unsigned long)lock, (unsigned long)handle, (unsigned long)kread8(lock + 0x18));
-                // UELF watchdog clock: two UELF entries (getppid) 50 ms apart stamp the TSC; a failed stamp leaves the watchdog off.
-                const uint64_t cal_req = p3 + __builtin_offsetof(struct kstuff_fself_p3, cal_req);
-                const uint64_t cal_tsc = p3 + __builtin_offsetof(struct kstuff_fself_p3, cal_tsc);
-                uint64_t tsc[2] = {0, 0};
-                struct timespec ts[2];
-                for(int i = 0; i < 2; i++)
-                {
-                    uint64_t one = 1;
-                    if(i)
-                        usleep(50000);
-                    if(copyin(cal_req, &one, 8) != 8)
-                        break;
-                    clock_gettime(CLOCK_MONOTONIC, &ts[i]);
-                    (void)getppid();
-                    if(!kread8(cal_req))
-                        tsc[i] = kread8(cal_tsc);
-                }
-                const uint64_t ns = tsc[1] ? (uint64_t)(ts[1].tv_sec - ts[0].tv_sec) * 1000000000ull
-                                             + (uint64_t)ts[1].tv_nsec - (uint64_t)ts[0].tv_nsec : 0;
-                uint64_t per_ms = tsc[0] && tsc[1] > tsc[0] && ns >= 1000000 ? (tsc[1] - tsc[0]) * 1000000ull / ns : 0;
-                if(per_ms && copyin(p3 + __builtin_offsetof(struct kstuff_fself_p3, tsc_per_ms), &per_ms, 8) != 8)
-                    per_ms = 0;
-                klog_printf("kstuff-ng: DIAG FSELF P3 watchdog tsc_per_ms=%lu stuck_ms=%d watch_va=0x%lx (%s)\n",
-                            (unsigned long)per_ms, KSTUFF_FSELF_P3_STUCK_MS,
-                            (unsigned long)(p3 + __builtin_offsetof(struct kstuff_fself_p3, holder_tsc)),
-                            per_ms ? "armed" : "off");
-            }
-            else
-                klog_printf("kstuff-ng: DIAG FSELF P3 auth sm sx not found at kdata+0x20a4648 (name=0x%lx word=0x%lx handle=0x%lx); FSELF hooks off\n",
-                            (unsigned long)name, (unsigned long)word, (unsigned long)handle);
+            uint64_t candidate = kdata_base + kms_offsets[i];
+            uint64_t name = kread8(candidate);
+            uint64_t owner = kread8(candidate + 0x18);
+            // Indices 0..0x6f are never free (put rejects them), which pins the bitmap offset too.
+            // 14.22 keeps the "kms" literal at kdata+0x642289; staying inside the image never reads an unmapped page.
+            if(name >= kdata_base && name < kdata_base + 0x2800000
+            && (kread8(name) & 0xffffffff) == 0x00736d6b /* "kms\0" */
+            && !(kread8(candidate + 8) & 0x10) /* adaptive: owner-spin reads the poisoned owner */
+            && (owner == 1 || (owner >> 48) == 0xffff)
+            && kread8(candidate + 0x88) == 0
+            && !(kread8(candidate + 0x90) & 0xffffffffffffull))
+                kms = candidate;
         }
-        {
-            // No-TF ASLR disable across 14.00-14.42:
-            // - 14.00-14.20: "rtld stats lock" mtx in dynlib_obj_create (before self_parse_phdrs)
-            // - 14.22-14.42: "application lock" sx in exec_self_imgact's pre-ASLR helper (before VOP_UNLOCK)
-            uint64_t lock = 0, vop_fn = 0, vop_str = 0;
-            int is_mtx = 0;
-            switch(fwver)
-            {
-            case 0x1400:
-            case 0x1410: lock = kdata_base + 0x3070a18; vop_fn = kdata_base - 0x95a5d0; vop_str = kdata_base + 0xde67a0; is_mtx = 1; break;
-            case 0x1420: lock = kdata_base + 0x3071828; vop_fn = kdata_base - 0x95a590; vop_str = kdata_base + 0xde67a0; is_mtx = 1; break;
-            case 0x1422: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x634150; vop_str = kdata_base + 0x602e4e; break;
-            case 0x1423: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x634150; vop_str = kdata_base + 0x5d9f79; break;
-            case 0x1440: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x633120; vop_str = kdata_base + 0x5da5f1; break;
-            case 0x1442: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x633120; vop_str = kdata_base + 0x6e08d6; break;
-            }
-            if(lock && vop_fn && vop_str)
-            {
-                uint64_t name = kread8(lock);
-                uint64_t flags = kread8(lock + 8);
-                uint64_t word = kread8(lock + 0x18);
-                uint64_t guard = kdata_base + 0x2c6c310;
-                uint64_t guard_val = kread8(guard);
-                uint64_t vop_str_head = kread8(vop_str);
-                int name_ok = name >= kdata_base && name < kdata_base + 0x2800000
-                           && (is_mtx
-                               ? (kread8(name) == 0x61747320646c7472ull /* "rtld sta" */
-                               && kread8(name + 8) == 0x006b636f6c207374ull /* "ts lock\0" */)
-                               : (kread8(name) == 0x746163696c707061ull /* "applicat" */
-                               && kread8(name + 8) == 0x6b636f6c206e6f69ull /* "ion lock" */
-                               && !(kread8(name + 16) & 0xff)));
-                int aux_ok = is_mtx
-                           ? ((uint32_t)vop_str_head <= 3)
-                           : (vop_str_head == 0x646c6975422f3a57ull /* "W:/Build" */);
-                int lock_ok = name_ok
-                           && (flags & 0x10010) == 0x10000
-                           && (word == (is_mtx ? 4ull : 1ull) || (word >> 48) == 0xffff)
-                           && aux_ok
-                           && guard_val;
-                uint64_t aslr = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, aslr_notf);
-                uint64_t cfg[3] = { guard, vop_fn, vop_str };
-                if(lock_ok
-                && copyin(aslr + __builtin_offsetof(struct kstuff_aslr_notf, guard), cfg, sizeof(cfg)) == sizeof(cfg)
-                && copyin(aslr + __builtin_offsetof(struct kstuff_aslr_notf, lock), &lock, sizeof(lock)) == sizeof(lock))
-                    klog_printf("kstuff-ng: DIAG ASLR no-TF armed on %s 0x%lx (fn=0x%lx)\n",
-                                is_mtx ? "rtld stats lock" : "application lock",
-                                (unsigned long)lock, (unsigned long)vop_fn);
-                else
-                    klog_printf("kstuff-ng: DIAG ASLR no-TF skipped (name=0x%lx flags=0x%lx word=0x%lx guard=0x%lx aux=0x%lx)\n",
-                                (unsigned long)name, (unsigned long)flags, (unsigned long)word,
-                                (unsigned long)guard_val, (unsigned long)vop_str_head);
-            }
-            else
-                klog_printf("kstuff-ng: DIAG ASLR no-TF unsupported on fw 0x%lx\n", (unsigned long)fwver);
-        }
-#if KSTUFF_KLOGK
-        {
-            // kern.msgbuf is Sony's "nanobug:PRIVLOG" ring in kdata .bss, not msgbufp (14.22 sysctl 0x806ba270 -> 0x809c02f0, appender
-            // 0x809bfda0); its offsets are the same in the 14.00 .data dump.  Each check sets its own bit so a refusal says which
-            // assumption broke.  Appenders run concurrently, so a torn snapshot (bits 0x80-0x800) is retried a few times.
-            uint64_t base = kdata_base;
-            uint64_t name = 0, flags = 0, owner = 0, total = 0, recidx = 0, wrap = 0, meta = 0;
-            uint32_t fail = fwver >= 0x1400 && fwver <= 0x1442 ? 0 : 0x1;
-            for(int attempt = 0; !(fail & 0x1) && attempt < 8; attempt++)
-            {
-                name = kread8(base + KLOGK_PL_MTX);
-                flags = kread8(base + KLOGK_PL_MTX + 8);
-                owner = kread8(base + KLOGK_PL_MTX + KLOGK_MTX_WORD);
-                total = kread8(base + KLOGK_PL_TOTAL);
-                recidx = kread8(base + KLOGK_PL_TOTAL + 8);
-                wrap = kread8(base + KLOGK_PL_META);
-                meta = kread8(base + KLOGK_PL_META + 8);
-                const uint32_t pos = (uint32_t)(meta >> 32);
-                const int name_in_range = name >= base && name < base + 0x2800000;
-                uint32_t rec_fail = 0x200 | 0x400 | 0x800;
-                if(recidx && !(recidx % KLOGK_PL_REC_LEN))
-                {
-                    // Last record: b0 12 00, len:24, tid:32, tsc:64, old_total:16, and its start bit in the bitmap.
-                    const uint64_t r = recidx - KLOGK_PL_REC_LEN;
-                    uint8_t rec[KLOGK_PL_REC_LEN];
-                    for(int i = 0; i < KLOGK_PL_REC_LEN; i++)
-                        rec[i] = (uint8_t)kread8(base + KLOGK_PL_REC + (r + i) % KLOGK_PL_REC_SIZE);
-                    const uint32_t bitmap = (uint32_t)kread8(base + KLOGK_PL_BITMAP + r % KLOGK_PL_REC_SIZE / 32 * 4);
-                    const uint32_t len = rec[3] | rec[4] << 8 | rec[5] << 16;
-                    rec_fail = (rec[0] == 0xb0 && rec[1] == 0x12 && !rec[2] ? 0 : 0x200)
-                             | (bitmap >> (r % 32) & 1 ? 0 : 0x400)
-                             | (((rec[18] | rec[19] << 8) + len - total) & 0xffff ? 0x800 : 0);
-                }
-                else if(!recidx && !total)
-                    rec_fail = 0;
-                fail = (name_in_range ? 0 : 0x2)
-                     | (name_in_range && kread8(name) == KLOGK_PL_NAME0 && kread8(name + 8) == KLOGK_PL_NAME1 ? 0 : 0x4)
-                     // lock_classes[0] is mtx_spin; LO_INITIALIZED 0x10000 (14.00 reads 0x30100).
-                     | (((uint32_t)flags >> 24 & 0xf) == 0 && (flags & 0x10000) ? 0 : 0x8)
-                     | (owner == KLOGK_MTX_UNOWNED || (owner >> 48) == 0xffff ? 0 : 0x10)
-                     | ((uint32_t)meta ? 0 : 0x20)
-                     | (pos <= KLOGK_PL_TEXT_SIZE ? 0 : 0x40)
-                     | (total == wrap * KLOGK_PL_TEXT_SIZE + pos ? 0 : 0x80)
-                     | (recidx % KLOGK_PL_REC_LEN ? 0x100 : 0)
-                     | rec_fail;
-                if(!(fail & 0xf80))
-                    break;
-            }
-            uint64_t slot = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, klogk.kdata);
-            if(!fail && copyin(slot, &base, 8) == 8)
-                klog_printf("kstuff-ng: DIAG klogk privlog kdata+0x%x pos=0x%x wrap=%lu total=0x%lx rec=0x%lx (UELF lines: kstuff-k:)\n",
-                            (unsigned int)KLOGK_PL_TEXT, (unsigned int)(meta >> 32), (unsigned long)wrap,
-                            (unsigned long)total, (unsigned long)recidx);
-            else
-                klog_printf("kstuff-ng: DIAG klogk privlog refused fail=0x%x name=0x%lx flags=0x%lx owner=0x%lx meta=0x%lx wrap=%lu total=0x%lx rec=0x%lx; UELF lines off\n",
-                            (unsigned int)fail, (unsigned long)name, (unsigned long)flags, (unsigned long)owner,
-                            (unsigned long)meta, (unsigned long)wrap, (unsigned long)total, (unsigned long)recidx);
-        }
+        uint64_t idx_lock = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, gp_probe.idx_lock);
+        if(kms && copyin(idx_lock, &kms, 8) == 8)
+            klog_printf("kstuff-ng: DIAG FPKG P2 index lock kms 0x%lx (kdata+0x%lx) bitmap[3]=0x%lx [4]=0x%lx\n",
+                        (unsigned long)kms, (unsigned long)(kms - kdata_base),
+                        (unsigned long)kread8(kms + 0xa0), (unsigned long)kread8(kms + 0xa8));
+        else
+            klog_printf("kstuff-ng: DIAG FPKG P2 index lock not found; get/put index hooks off\n");
+#else
+        if(lock && word == 1 && copyin(gp_lock, &lock, 8) == 8 && copyin(lock + 0x18, &poison, 8) == 8)
+            klog_printf("kstuff-ng: DIAG GP probe armed on SblPfs:sx 0x%lx\n", (unsigned long)lock);
+        else
+            klog_printf("kstuff-ng: DIAG GP probe not armed (word=0x%lx)\n", (unsigned long)word);
 #endif
     }
-    notify("Welcome To Kstuff NG 1.06\nPlayStation 5 FW: %x.%02x (%s)\nBy EchoStretch, Drakmor, Pharaoh2k, Mart, ArkSama and Fuuko",
+#if KSTUFF_FSELF_P3
+    {
+        // "auth sm sx" brackets every authmgr SAMU call; same .data offset on 14.00 and 14.22, so prove name and class before UELF trusts it.
+        uint64_t lock = kdata_base + 0x20a4648;
+        uint64_t name = kread8(lock);
+        uint64_t word = kread8(lock + 0x18);
+        uint64_t p3 = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fself_p3);
+        // fake_state is zero (TDS_INACTIVE): an owner whose td_state sits there is "not running", so sx_xlock sleeps on it instead of spinning.
+        uint64_t fake_state = (p3 + __builtin_offsetof(struct kstuff_fself_p3, fake_state) + 15) & ~15ull;
+        // Mailbox handle loaded by every authmgr call site, stack-protector guard sx_xlock copies to [rbp-0x30], shadow sx, fake owner.
+        uint64_t addrs[4] = { kdata_base + 0xdec490, kdata_base + 0x2c6c310,
+                              p3 + __builtin_offsetof(struct kstuff_fself_p3, shadow), fake_state - 0x400 };
+        uint64_t handle = kread8(addrs[0]);
+        // Same name and class as the real lock (adaptive, recursion 0), and open (1) until UELF first takes the real one.
+        struct kstuff_fself_p3_sx shadow = { name, (uint32_t)kread8(lock + 8), 0, 0, 1 };
+        int lock_ok = fwver >= 0x1400
+                   && name >= kdata_base && name < kdata_base + 0x2800000
+                   && kread8(name) == 0x206d732068747561ull /* "auth sm " */
+                   && (kread8(name + 8) & 0xffffff) == 0x007873 /* "sx\0" */
+                   && (uint32_t)kread8(lock + 8) == 0x2330000
+                   && (word == 1 || (word >> 48) == 0xffff)
+                   && handle && handle < 0x100 && kread8(addrs[1]);
+        if(lock_ok
+        && copyin(addrs[2], &shadow, sizeof(shadow)) == sizeof(shadow)
+        && copyin(p3 + __builtin_offsetof(struct kstuff_fself_p3, mailbox_handle), addrs, sizeof(addrs)) == sizeof(addrs)
+        && copyin(p3 + __builtin_offsetof(struct kstuff_fself_p3, lock), &lock, 8) == 8)
+        {
+            // Every UELF entry plants the poison on a free word, and getppid is hooked.
+            (void)getppid();
+            klog_printf("kstuff-ng: DIAG FSELF P3 lock auth sm sx 0x%lx handle=%lu word=0x%lx (always armed)\n",
+                        (unsigned long)lock, (unsigned long)handle, (unsigned long)kread8(lock + 0x18));
+            // UELF watchdog clock: two UELF entries (getppid) 50 ms apart stamp the TSC; a failed stamp leaves the watchdog off.
+            const uint64_t cal_req = p3 + __builtin_offsetof(struct kstuff_fself_p3, cal_req);
+            const uint64_t cal_tsc = p3 + __builtin_offsetof(struct kstuff_fself_p3, cal_tsc);
+            uint64_t tsc[2] = {0, 0};
+            struct timespec ts[2];
+            for(int i = 0; i < 2; i++)
+            {
+                uint64_t one = 1;
+                if(i)
+                    usleep(50000);
+                if(copyin(cal_req, &one, 8) != 8)
+                    break;
+                clock_gettime(CLOCK_MONOTONIC, &ts[i]);
+                (void)getppid();
+                if(!kread8(cal_req))
+                    tsc[i] = kread8(cal_tsc);
+            }
+            const uint64_t ns = tsc[1] ? (uint64_t)(ts[1].tv_sec - ts[0].tv_sec) * 1000000000ull
+                                         + (uint64_t)ts[1].tv_nsec - (uint64_t)ts[0].tv_nsec : 0;
+            uint64_t per_ms = tsc[0] && tsc[1] > tsc[0] && ns >= 1000000 ? (tsc[1] - tsc[0]) * 1000000ull / ns : 0;
+            if(per_ms && copyin(p3 + __builtin_offsetof(struct kstuff_fself_p3, tsc_per_ms), &per_ms, 8) != 8)
+                per_ms = 0;
+            klog_printf("kstuff-ng: DIAG FSELF P3 watchdog tsc_per_ms=%lu stuck_ms=%d watch_va=0x%lx (%s)\n",
+                        (unsigned long)per_ms, KSTUFF_FSELF_P3_STUCK_MS,
+                        (unsigned long)(p3 + __builtin_offsetof(struct kstuff_fself_p3, holder_tsc)),
+                        per_ms ? "armed" : "off");
+        }
+        else
+            klog_printf("kstuff-ng: DIAG FSELF P3 auth sm sx not found at kdata+0x20a4648 (name=0x%lx word=0x%lx handle=0x%lx); FSELF hooks off\n",
+                        (unsigned long)name, (unsigned long)word, (unsigned long)handle);
+    }
+#endif
+#if KSTUFF_KELF_NO_TF
+    {
+        // No-TF ASLR disable across 14.00-14.42 (ported from EchoStretch#123):
+        // - 14.00-14.20: "rtld stats lock" mtx in dynlib_obj_create (before self_parse_phdrs)
+        // - 14.22-14.42: "application lock" sx in exec_self_imgact's pre-ASLR helper (before VOP_UNLOCK)
+        uint64_t lock = 0, vop_fn = 0, vop_str = 0;
+        int is_mtx = 0;
+        switch(fwver)
+        {
+        case 0x1400:
+        case 0x1410: lock = kdata_base + 0x3070a18; vop_fn = kdata_base - 0x95a5d0; vop_str = kdata_base + 0xde67a0; is_mtx = 1; break;
+        case 0x1420: lock = kdata_base + 0x3071828; vop_fn = kdata_base - 0x95a590; vop_str = kdata_base + 0xde67a0; is_mtx = 1; break;
+        case 0x1422: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x634150; vop_str = kdata_base + 0x602e4e; break;
+        case 0x1423: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x634150; vop_str = kdata_base + 0x5d9f79; break;
+        case 0x1440: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x633120; vop_str = kdata_base + 0x5da5f1; break;
+        case 0x1442: lock = kdata_base + 0x2efdfd0; vop_fn = kdata_base - 0x633120; vop_str = kdata_base + 0x6e08d6; break;
+        }
+        if(lock && vop_fn && vop_str)
+        {
+            uint64_t name = kread8(lock);
+            uint64_t flags = kread8(lock + 8);
+            uint64_t word = kread8(lock + 0x18);
+            uint64_t guard = kdata_base + 0x2c6c310;
+            uint64_t guard_val = kread8(guard);
+            uint64_t vop_str_head = kread8(vop_str);
+            int name_ok = name >= kdata_base && name < kdata_base + 0x2800000
+                       && (is_mtx
+                           ? (kread8(name) == 0x61747320646c7472ull /* "rtld sta" */
+                           && kread8(name + 8) == 0x006b636f6c207374ull /* "ts lock\0" */)
+                           : (kread8(name) == 0x746163696c707061ull /* "applicat" */
+                           && kread8(name + 8) == 0x6b636f6c206e6f69ull /* "ion lock" */
+                           && !(kread8(name + 16) & 0xff)));
+            int aux_ok = is_mtx
+                       ? ((uint32_t)vop_str_head <= 3)
+                       : (vop_str_head == 0x646c6975422f3a57ull /* "W:/Build" */);
+            int lock_ok = name_ok
+                       && (flags & 0x10010) == 0x10000
+                       && (word == (is_mtx ? 4ull : 1ull) || (word >> 48) == 0xffff)
+                       && aux_ok
+                       && guard_val;
+            uint64_t aslr = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, aslr_notf);
+            uint64_t cfg[3] = { guard, vop_fn, vop_str };
+            if(lock_ok
+            && copyin(aslr + __builtin_offsetof(struct kstuff_aslr_notf, guard), cfg, sizeof(cfg)) == sizeof(cfg)
+            && copyin(aslr + __builtin_offsetof(struct kstuff_aslr_notf, lock), &lock, sizeof(lock)) == sizeof(lock))
+                klog_printf("kstuff-ng: DIAG ASLR no-TF armed on %s 0x%lx (fn=0x%lx)\n",
+                            is_mtx ? "rtld stats lock" : "application lock",
+                            (unsigned long)lock, (unsigned long)vop_fn);
+            else
+                klog_printf("kstuff-ng: DIAG ASLR no-TF skipped (name=0x%lx flags=0x%lx word=0x%lx guard=0x%lx aux=0x%lx)\n",
+                            (unsigned long)name, (unsigned long)flags, (unsigned long)word,
+                            (unsigned long)guard_val, (unsigned long)vop_str_head);
+        }
+        else
+            klog_printf("kstuff-ng: DIAG ASLR no-TF unsupported on fw 0x%lx\n", (unsigned long)fwver);
+    }
+#endif
+#if KSTUFF_KLOGK
+    {
+        // kern.msgbuf is Sony's "nanobug:PRIVLOG" ring in kdata .bss, not msgbufp (14.22 sysctl 0x806ba270 -> 0x809c02f0, appender
+        // 0x809bfda0); its offsets are the same in the 14.00 .data dump.  Each check sets its own bit so a refusal says which
+        // assumption broke.  Appenders run concurrently, so a torn snapshot (bits 0x80-0x800) is retried a few times.
+        uint64_t base = kdata_base;
+        uint64_t name = 0, flags = 0, owner = 0, total = 0, recidx = 0, wrap = 0, meta = 0;
+        uint32_t fail = fwver >= 0x1400 && fwver <= 0x1442 ? 0 : 0x1;
+        for(int attempt = 0; !(fail & 0x1) && attempt < 8; attempt++)
+        {
+            name = kread8(base + KLOGK_PL_MTX);
+            flags = kread8(base + KLOGK_PL_MTX + 8);
+            owner = kread8(base + KLOGK_PL_MTX + KLOGK_MTX_WORD);
+            total = kread8(base + KLOGK_PL_TOTAL);
+            recidx = kread8(base + KLOGK_PL_TOTAL + 8);
+            wrap = kread8(base + KLOGK_PL_META);
+            meta = kread8(base + KLOGK_PL_META + 8);
+            const uint32_t pos = (uint32_t)(meta >> 32);
+            const int name_in_range = name >= base && name < base + 0x2800000;
+            uint32_t rec_fail = 0x200 | 0x400 | 0x800;
+            if(recidx && !(recidx % KLOGK_PL_REC_LEN))
+            {
+                // Last record: b0 12 00, len:24, tid:32, tsc:64, old_total:16, and its start bit in the bitmap.
+                const uint64_t r = recidx - KLOGK_PL_REC_LEN;
+                uint8_t rec[KLOGK_PL_REC_LEN];
+                for(int i = 0; i < KLOGK_PL_REC_LEN; i++)
+                    rec[i] = (uint8_t)kread8(base + KLOGK_PL_REC + (r + i) % KLOGK_PL_REC_SIZE);
+                const uint32_t bitmap = (uint32_t)kread8(base + KLOGK_PL_BITMAP + r % KLOGK_PL_REC_SIZE / 32 * 4);
+                const uint32_t len = rec[3] | rec[4] << 8 | rec[5] << 16;
+                rec_fail = (rec[0] == 0xb0 && rec[1] == 0x12 && !rec[2] ? 0 : 0x200)
+                         | (bitmap >> (r % 32) & 1 ? 0 : 0x400)
+                         | (((rec[18] | rec[19] << 8) + len - total) & 0xffff ? 0x800 : 0);
+            }
+            else if(!recidx && !total)
+                rec_fail = 0;
+            fail = (name_in_range ? 0 : 0x2)
+                 | (name_in_range && kread8(name) == KLOGK_PL_NAME0 && kread8(name + 8) == KLOGK_PL_NAME1 ? 0 : 0x4)
+                 // lock_classes[0] is mtx_spin; LO_INITIALIZED 0x10000 (14.00 reads 0x30100).
+                 | (((uint32_t)flags >> 24 & 0xf) == 0 && (flags & 0x10000) ? 0 : 0x8)
+                 | (owner == KLOGK_MTX_UNOWNED || (owner >> 48) == 0xffff ? 0 : 0x10)
+                 | ((uint32_t)meta ? 0 : 0x20)
+                 | (pos <= KLOGK_PL_TEXT_SIZE ? 0 : 0x40)
+                 | (total == wrap * KLOGK_PL_TEXT_SIZE + pos ? 0 : 0x80)
+                 | (recidx % KLOGK_PL_REC_LEN ? 0x100 : 0)
+                 | rec_fail;
+            if(!(fail & 0xf80))
+                break;
+        }
+        uint64_t slot = shared_area_kernel + __builtin_offsetof(struct shared_area_layout, klogk.kdata);
+        if(!fail && copyin(slot, &base, 8) == 8)
+            klog_printf("kstuff-ng: DIAG klogk privlog kdata+0x%x pos=0x%x wrap=%lu total=0x%lx rec=0x%lx (UELF lines: kstuff-k:)\n",
+                        (unsigned int)KLOGK_PL_TEXT, (unsigned int)(meta >> 32), (unsigned long)wrap,
+                        (unsigned long)total, (unsigned long)recidx);
+        else
+            klog_printf("kstuff-ng: DIAG klogk privlog refused fail=0x%x name=0x%lx flags=0x%lx owner=0x%lx meta=0x%lx wrap=%lu total=0x%lx rec=0x%lx; UELF lines off\n",
+                        (unsigned int)fail, (unsigned long)name, (unsigned long)flags, (unsigned long)owner,
+                        (unsigned long)meta, (unsigned long)wrap, (unsigned long)total, (unsigned long)recidx);
+    }
+#endif
+#endif
+    r0gdb_restore_affinity();
+    notify("Welcome To ElKerninoStuff 0.1.7\nPlayStation 5 FW: %x.%02x (%s)\nHistorical kstuff-ng creators & maintainers: EchoStretch, Drakmor, Pharaoh2k, ArkSama, Fuuko\nMaintained by Fenix46 and BreadJS",
            (unsigned int)(fwver >> 8), (unsigned int)(fwver & 0xFF), console_type);
     return 0;
 }

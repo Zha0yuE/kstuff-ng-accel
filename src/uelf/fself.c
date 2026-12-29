@@ -1,9 +1,7 @@
 #include <string.h>
 #include <errno.h>
-#include <sys/syscall.h>
 #include "fself.h"
 #include "utils.h"
-#include "structs.h"
 #include "traps.h"
 #include "log.h"
 #include "syscall_fixes.h"
@@ -271,38 +269,19 @@ extern char decryptMultipleSelfBlocks_watchpoint_lr[];
 extern char decryptMultipleSelfBlocks_epilogue[];
 extern char mini_syscore_header[];
 
-enum
-{
-    WATCHPOINT_ARG_SCRATCH_QWORDS = 5,
-    WATCHPOINT_DBGREGS_QWORDS = 7,
-    WATCHPOINT_SAVE_QWORDS = WATCHPOINT_ARG_SCRATCH_QWORDS + WATCHPOINT_DBGREGS_QWORDS,
-    WATCHPOINT_MAX_FRAME_QWORDS = 6,
-};
-
 static int set_dbgregs_for_watchpoint(uint64_t* regs, const uint64_t* dbgregs, size_t frame_size)
 {
-    uint64_t buf[WATCHPOINT_MAX_FRAME_QWORDS + WATCHPOINT_SAVE_QWORDS];
-    size_t frame_qwords = frame_size / sizeof(uint64_t);
-    size_t total_size = frame_size + WATCHPOINT_SAVE_QWORDS * sizeof(uint64_t);
+    uint64_t buf[frame_size/8 + 7];
     uint64_t new_rsp;
     struct dbgregs_snapshot snapshot;
-    if(frame_qwords > WATCHPOINT_MAX_FRAME_QWORDS)
-        return 0;
     if(peek_stack_checked(regs, buf, frame_size))
         return 0;
     if(snapshot_current_dbgregs_checked(&snapshot))
         return 0;
-    /*
-     * Leave outgoing-argument scratch below the saved debug registers so
-     * callers that pass stack arguments via [rsp+...] (such as
-     * decryptMultipleSelfBlocks) do not overwrite saved DR0..DR2, while
-     * keeping the 96-byte shift 16-byte aligned.
-     */
-    memset(buf + frame_qwords, 0, WATCHPOINT_ARG_SCRATCH_QWORDS * sizeof(uint64_t));
-    memcpy(buf + frame_qwords + WATCHPOINT_ARG_SCRATCH_QWORDS, snapshot.dr, sizeof(snapshot.dr));
-    buf[frame_qwords + WATCHPOINT_ARG_SCRATCH_QWORDS + 6] = snapshot.had_dbregs;
-    new_rsp = regs[RSP] - WATCHPOINT_SAVE_QWORDS * sizeof(uint64_t);
-    if(copy_to_kernel(new_rsp, buf, total_size))
+    memcpy(buf + frame_size/8, snapshot.dr, sizeof(snapshot.dr));
+    buf[frame_size/8 + 6] = snapshot.had_dbregs;
+    new_rsp = regs[RSP] - (sizeof(buf) - frame_size);
+    if(copy_to_kernel(new_rsp, buf, sizeof(buf)))
         return 0;
     if(install_dbgregs_checked(dbgregs, &snapshot))
     {
@@ -316,15 +295,12 @@ static int set_dbgregs_for_watchpoint(uint64_t* regs, const uint64_t* dbgregs, s
 
 static int unset_dbgregs_for_watchpoint(uint64_t* regs)
 {
-    uint64_t dbgregs[WATCHPOINT_DBGREGS_QWORDS];
-    if(peek_stack_tail_checked(regs, dbgregs,
-                               WATCHPOINT_SAVE_QWORDS * sizeof(uint64_t),
-                               WATCHPOINT_ARG_SCRATCH_QWORDS * sizeof(uint64_t),
-                               sizeof(dbgregs)))
+    uint64_t dbgregs[7];
+    if(peek_stack_checked(regs, dbgregs, sizeof(dbgregs)))
         return 0;
     if(restore_dbgregs_state_checked(dbgregs, dbgregs[6]))
         return 0;
-    regs[RSP] += WATCHPOINT_SAVE_QWORDS * sizeof(uint64_t);
+    regs[RSP] += sizeof(dbgregs);
     return 1;
 }
 
@@ -351,8 +327,6 @@ static uint64_t dbgregs_for_decryptMultipleSelfBlocks[6] = {
 
 void handle_fself_syscall(uint64_t* regs)
 {
-    if(uelf_is_no_tf())
-        return;
     s_header_cache.valid = 0;
     s_context_cache.valid = 0;
 	start_syscall_with_dbgregs(regs, dbgregs_for_fself);
@@ -374,8 +348,10 @@ void handle_fself_trap(uint64_t* regs, uint32_t trapno)
         regs[RSP] += sizeof(fself_header_backup);
         regs[RIP] = *(uint64_t*)(fself_header_backup + sizeof(fself_header_backup) - 8);
     }
-    else if(uelf_is_no_tf() && trapno == FSELF_P3_TRAP_RETURN)
+#if KSTUFF_FSELF_P3
+    else if(trapno == FSELF_P3_TRAP_RETURN)
         fself_p3_handle_return(regs);
+#endif
 }
 
 
@@ -560,44 +536,6 @@ int try_handle_fself_mailbox(uint64_t* regs, uint64_t lr)
 #undef RETURN_FSELF_MAILBOX
 }
 
-/*
- * self_pager only retains 4 active sceSblAuthMgr contexts in its LRU cache.
- * When an unwired process (such as a system daemon with proc->appinfo == NULL)
- * loads more than 4 fake .sprx modules, earlier modules are evicted and a
- * later demand fault re-enters self_pager_activate -> sceSblAuthMgrAuthHeader
- * outside any hooked syscall. Setting the vm_map wire bit (0x4) during
- * dynlib_load_prx makes the kernel call vm_map_wire() on the fake .sprx
- * segments while kstuff's syscall hooks are armed, without affecting mmap().
- */
-static void wire_dynlib_vm_map(void)
-{
-    uint64_t fw = FWVER;
-    if(fw < 0x100 || fw >= 0x1400)
-        return;
-
-    /* Derived from sys_mlockall (proc->p_vmspace) and
-     * application_on_exec_switched_vmspace (vm_map wire flag byte). */
-    const uint64_t proc_vmspace_offset = 0x200;
-    const uint64_t vm_map_wire_offset = fw < 0x105 ? 0x22c :
-                                        fw < 0x600 ? 0x23c : 0x244;
-    uint64_t td, frame, sysno, proc, vmspace;
-    uint8_t flags;
-    if(copy_current_thread_from_pcpu_cached(&td) || !td
-    || copy_u64_from_kernel(&frame, td + td_frame) || !frame
-    || copy_u64_from_kernel(&sysno, frame + iret_rax)
-    || (uint32_t)sysno != SYS_dynlib_load_prx)
-        return;
-    if(copy_u64_from_kernel(&proc, td + td_proc) || !proc
-    || copy_u64_from_kernel(&vmspace, proc + proc_vmspace_offset) || !vmspace
-    || copy_from_kernel(&flags, vmspace + vm_map_wire_offset, sizeof(flags)))
-        return;
-    if(!(flags & 0x4))
-    {
-        flags |= 0x4;
-        (void)copy_to_kernel(vmspace + vm_map_wire_offset, &flags, sizeof(flags));
-    }
-}
-
 int try_handle_fself_trap(uint64_t* regs)
 {
     METRIC_TIME_START(start_cycles);
@@ -610,35 +548,28 @@ int try_handle_fself_trap(uint64_t* regs)
     if(regs[RIP] == (uint64_t)loadSelfSegment_watchpoint)
     {
         METRIC_INC(fself_trap_watchpoint);
-        /*
-         * TODO(FW_PORT): verify the watchpoint helper prologue push count and
-         * destination register. 1.00-10.60 push 3 registers (frame[4], LR at
-         * frame[3]); 11.00+ push 5 registers (frame[6], LR at frame[5]).
-         */
-        size_t frame_qwords = (FWVER >= 0x1100) ? 6 : 4;
-        size_t frame_size = frame_qwords * sizeof(uint64_t);
-        uint64_t frame[6];
-        if(copy_from_kernel(frame, regs[RSP], frame_size))
+        uint64_t frame[4];
+        if(copy_from_kernel(frame, regs[RSP], sizeof(frame)))
             RETURN_FSELF_TRAP(FSELF_HANDLE_HANDLED);
+        /* TODO(FW_PORT): verify the watchpoint's destination register. */
         regs[(FWVER >= 0x800) ? RAX : R10] |= 0xffffull << 48;
-        uint64_t lr = frame[frame_qwords - 1];
-        if(lr == (uint64_t)loadSelfSegment_watchpoint_lr)
+        if(frame[3] == (uint64_t)loadSelfSegment_watchpoint_lr)
         {
-            if(set_dbgregs_for_watchpoint(regs, dbgregs_for_loadSelfSegment, frame_size))
+            if(set_dbgregs_for_watchpoint(regs, dbgregs_for_loadSelfSegment, sizeof(frame)))
                 emulated = 1;
             else
                 RETURN_FSELF_TRAP(FSELF_HANDLE_HANDLED);
         }
-        else if(lr == (uint64_t)decryptSelfBlock_watchpoint_lr)
+        else if(frame[3] == (uint64_t)decryptSelfBlock_watchpoint_lr)
         {
-            if(set_dbgregs_for_watchpoint(regs, dbgregs_for_decryptSelfBlock, frame_size))
+            if(set_dbgregs_for_watchpoint(regs, dbgregs_for_decryptSelfBlock, sizeof(frame)))
                 emulated = 1;
             else
                 RETURN_FSELF_TRAP(FSELF_HANDLE_HANDLED);
         }
-        else if(lr == (uint64_t)decryptMultipleSelfBlocks_watchpoint_lr)
+        else if(frame[3] == (uint64_t)decryptMultipleSelfBlocks_watchpoint_lr)
         {
-            if(set_dbgregs_for_watchpoint(regs, dbgregs_for_decryptMultipleSelfBlocks, frame_size))
+            if(set_dbgregs_for_watchpoint(regs, dbgregs_for_decryptMultipleSelfBlocks, sizeof(frame)))
                 emulated = 1;
             else
                 RETURN_FSELF_TRAP(FSELF_HANDLE_HANDLED);
@@ -689,8 +620,6 @@ int try_handle_fself_trap(uint64_t* regs)
                 RETURN_FSELF_TRAP(FSELF_HANDLE_HANDLED);
             if(copy_u16_to_kernel(regs[RDI] + 62, 0xdeb7))
                 RETURN_FSELF_TRAP(FSELF_HANDLE_HANDLED);
-            if(e_type == 0xfe18)
-                wire_dynlib_vm_map();
             regs[RSP] += 8;
             regs[RIP] = ret_addr;
             regs[RAX] = 0;
@@ -704,6 +633,7 @@ int try_handle_fself_trap(uint64_t* regs)
 #undef RETURN_FSELF_TRAP
 }
 
+#if KSTUFF_FSELF_P3
 /*
  * No-TF FSELF: every authmgr SAMU call is `sx_xlock(auth sm sx); mailbox;
  * sx_xunlock`.  The free lock word carries KSTUFF_FSELF_P3_FREE, so each
@@ -922,6 +852,11 @@ static void fself_p3_trace(uint8_t site, uint8_t outcome, uint32_t id, uint16_t 
           outcome < FSELF_P3_EV_COUNT ? s_p3_outcome_names[outcome] : "?", id, (unsigned int)count, value);
 }
 
+void fself_p3_debug_trace(uint32_t id, uint16_t count, uint32_t value)
+{
+    fself_p3_trace(0xff, FSELF_P3_EV_XO, id, count, value);
+}
+
 /* UELF took the real lock for td at site index: the watchdog times the hold from here. */
 static void fself_p3_note_holder(uint64_t td, int index)
 {
@@ -958,7 +893,7 @@ static void fself_p3_watchdog(uint64_t real)
     const uint64_t limit = KSTUFF_FSELF_P3_STUCK_MS * per_ms;
     const int held = (real & ~0xfull) == KSTUFF_FSELF_P3_HELD;
     const uint64_t since = held ? __atomic_load_n(&p3->holder_tsc, __ATOMIC_ACQUIRE) : 0;
-    /* Another CPU can stamp holder_tsc after now was read, so now - since would wrap. */
+    /* Another CPU can stamp holder_tsc after now was read; now - since would wrap. */
     if(since && now > since && now - since > limit)
     {
         const uint64_t age = (now - since) / per_ms;
@@ -999,7 +934,7 @@ static void fself_p3_watchdog(uint64_t real)
                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
         return;
     }
-    /* strand_since has the same race. */
+    /* Same race on strand_since. */
     if(now <= first)
         return;
     uint64_t reported = __atomic_load_n(&p3->strand_reported, __ATOMIC_RELAXED);
@@ -1076,14 +1011,19 @@ static int fself_p3_release_locks(uint64_t td)
     const uint64_t since = __atomic_exchange_n(&shared_area.fself_p3.holder_tsc, 0, __ATOMIC_ACQ_REL);
     if(since)
     {
+        const uint64_t now = uelf_rdtsc();
         // Only the holder releases, so this read-compare-store has no competing writer.
-        const uint64_t held = uelf_rdtsc() - since;
-        if(held > __atomic_load_n(&shared_area.fself_p3.max_hold_ticks, __ATOMIC_RELAXED))
+        // Guard against slight cross-core TSC skew when the thread migrates while holding.
+        if(now > since)
         {
-            __atomic_store_n(&shared_area.fself_p3.max_hold_ticks, held, __ATOMIC_RELAXED);
-            __atomic_store_n(&shared_area.fself_p3.max_hold_site,
-                             __atomic_load_n(&shared_area.fself_p3.holder_site, __ATOMIC_RELAXED),
-                             __ATOMIC_RELAXED);
+            const uint64_t held = now - since;
+            if(held > __atomic_load_n(&shared_area.fself_p3.max_hold_ticks, __ATOMIC_RELAXED))
+            {
+                __atomic_store_n(&shared_area.fself_p3.max_hold_ticks, held, __ATOMIC_RELAXED);
+                __atomic_store_n(&shared_area.fself_p3.max_hold_site,
+                                 __atomic_load_n(&shared_area.fself_p3.holder_site, __ATOMIC_RELAXED),
+                                 __ATOMIC_RELAXED);
+            }
         }
     }
     __atomic_store_n(&shared_area.fself_p3.holder, 0, __ATOMIC_RELEASE);
@@ -1325,9 +1265,15 @@ static int fself_p3_emulate_loadable(const uint64_t* regs, uint64_t request)
     s_context_cache.valid = 0;
     s_header_cache.valid = 0;
     // entry->ctx is one of authmgr's recycled context slots; if it now carries another id, its header is not this module's.
-    uint32_t slot_id;
+    uint32_t slot_id = 0;
     if(copy_u32_from_kernel(&slot_id, entry->ctx + 0x1c) || slot_id != id)
+    {
         fself_p3_count(&shared_area.fself_p3.ctx_alias);
+        KLOGK(KLOGK_URGENT, "P3 loadable ctx alias id=%u slot=%u ctx=%lx",
+              id, slot_id, entry->ctx);
+        fself_p3_fail(FSELF_P3_FAIL_AUTHINFO);
+        return FSELF_P3_DENIED;
+    }
     if(!get_context_fself_info(entry->ctx, &e_type, &is_ps4, authinfo, &have_authinfo))
     {
         fself_p3_fail(FSELF_P3_FAIL_AUTHINFO);
@@ -1475,6 +1421,26 @@ static void fself_p3_deny_xo(int index, uint64_t header, uint32_t size)
  * header is swapped for the kernel's signed mini-syscore header so SAMU
  * creates a real context; the return trap restores it and records the id.
  */
+/* No-TF execve hook runs at syscall entry; if p_appinfo is not attached yet, set the wire bit when the
+ * kernel verifies the FSELF header, before application_on_exec_switched_vmspace copies it to vm_map. */
+static void fself_p3_try_set_app_wire(uint32_t tag)
+{
+    uint64_t fw = FWVER;
+    if(fw < 0x1400 || fw > 0x1442)
+        return;
+    uint64_t td, proc, appinfo;
+    uint32_t flags;
+    if(copy_current_thread_from_pcpu_cached(&td) || !td
+    || copy_u64_from_kernel(&proc, td + td_proc) || !proc
+    || copy_u64_from_kernel(&appinfo, proc + 0x578) || !appinfo
+    || copy_u32_from_kernel(&flags, appinfo + 0x150) || (flags & 0x100))
+        return;
+    const uint32_t newflags = flags | 0x100;
+    if(copy_u32_to_kernel(appinfo + 0x150, newflags))
+        return;
+    fself_p3_debug_trace((uint32_t)appinfo, (uint16_t)(newflags & 0xffff), 0x77777700u | tag);
+}
+
 static void fself_p3_verify_header(uint64_t* regs, int index, uint64_t td, uint64_t request)
 {
     const uint64_t ctx = regs[RBX];
@@ -1499,6 +1465,8 @@ static void fself_p3_verify_header(uint64_t* regs, int index, uint64_t td, uint6
     if(fself)
         fself_p3_deny_xo(index, header, size);
 #endif
+    if(fself)
+        fself_p3_try_set_app_wire(1);
     uint8_t* backup = shared_area.fself_p3.hdr_backup;
     const size_t backup_size = sizeof(shared_area.fself_p3.hdr_backup);
     if(fself)
@@ -1911,5 +1879,6 @@ void fself_p3_handle_return(uint64_t* regs)
     else
         fself_p3_fail(FSELF_P3_FAIL_RETURN);
 }
+#endif
 
 #endif

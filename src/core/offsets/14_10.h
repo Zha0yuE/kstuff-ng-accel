@@ -3,6 +3,8 @@
 #define OFFSETS_14_10_H
 #include "../offsets.h"
 
+// Verified against kernel_1410.elf (inner ELF sha256 c455ae270d260883761d7b4d9aa3876847e69d3f5c12164c0bcdade5b454abc7)
+
 START_FW(1410)
 DEF(allproc, 0x28d9ea0)
 DEF(idt, 0x2f04300)
@@ -39,7 +41,7 @@ DEF(M_something, 0x153db90)
 DEF(loadSelfSegment_epilogue, -0x9af8fc)
 DEF(loadSelfSegment_watchpoint, -0x31eda4)
 DEF(loadSelfSegment_watchpoint_lr, -0x9afb47)
-DEF(decryptSelfBlock_watchpoint_lr, -0x9af7de)
+DEF(decryptSelfBlock_watchpoint_lr, -0x9af7d5)
 DEF(decryptSelfBlock_epilogue, -0x9af764)
 DEF(decryptMultipleSelfBlocks_watchpoint_lr, -0x9af0d9)
 DEF(decryptMultipleSelfBlocks_epilogue, -0x9af033)

@@ -1,0 +1,35 @@
+name: Python & static checks
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compile-check Python scripts
+        run: python3 -m py_compile scripts/patch_fw_1423.py scripts/analyze_kstuff_log.py
+
+      - name: Run automated test suite
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Run C scanner unit tests (ASan/UBSan)
+        run: |
+          gcc -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+            -Isrc/core src/core/shellcore_scan.c tests/test_shellcore_scan.c \
+            -o "$RUNNER_TEMP/test_shellcore_scan"
+          "$RUNNER_TEMP/test_shellcore_scan"

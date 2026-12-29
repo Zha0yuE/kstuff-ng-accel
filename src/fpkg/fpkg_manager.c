@@ -1,11 +1,9 @@
 #include "fpkg_manager.h"
-#include "diag.h"
 
 #include "a53_transport.h"
 #include <ps5/klog.h>
 #include "fpkg_patch.h"
 #include "fpkg_msgbuf_backend.h"
-#include "fpkg_write_backend.h"
 #include "fpkg_bootstrap_common.h"
 #include "libkernel_getpid.h"
 
@@ -22,11 +20,17 @@
 
 #include "utils.h"
 #include "krw_lock.h"
+#include "shared_area.h"
 #include "../../include/fpkg-control.h"
 #include "../../include/fpkg-resume.h"
 #include "../../include/fpkg-firmware-profile.h"
 
+#if KSTUFF_KELF_NO_TF
+extern uint64_t kstuff_shared_area_kernel;
+#endif
+
 #define SYSTEM_STATE_FLAG_NAME  "SceSystemStateMgrInfo"
+#define SYSTEM_STATUS_FLAG_NAME "SceSystemStateMgrStatus"
 #define EVENT_FLAG_WAITMODE_OR  2U
 #define EVENT_FLAG_ALL_BITS     UINT64_MAX
 #define POWER_POLL_INTERVAL_US  100000U
@@ -43,9 +47,23 @@ enum {
     /* MAIN_ON_STANDBY runs the main SoC and real A53 (for example during
      * BG_DAILY_CHECK Connected Standby wakes) and calls forceResumeAllApps().
      * SUSPEND_ON_GOING (300) still closes FPKG readiness before S3. */
+    SYSTEM_STATE_INVALID = 0U,
+    SYSTEM_STATE_INITIALIZING = 10U,
+    SYSTEM_STATE_SHUTDOWN_ON_GOING = 100U,
+    SYSTEM_STATE_POWER_SAVING = 200U,
+    SYSTEM_STATE_SUSPEND_ON_GOING = 300U,
     SYSTEM_STATE_MAIN_ON_STANDBY = 500U,
     SYSTEM_STATE_WORKING = 1000U,
 };
+
+/* Power request bits in SceSystemStateMgrStatus. The status flag can report a
+ * turn-off, reboot or standby request before the state value changes.
+ * Bit 0x200000 (ShellUI shutdown in progress) is set for both Rest Mode and
+ * full power-off while state is still WORKING (1000) and bit 0x400 is clear,
+ * so it must not be treated as a full shutdown signal on its own. */
+#define SYSTEM_STATUS_TURN_OFF_REQUEST 0x100ULL
+#define SYSTEM_STATUS_REBOOT_REQUEST 0x200ULL
+#define SYSTEM_STATUS_ENTER_STANDBY_REQUEST 0x400ULL
 
 typedef intptr_t kernel_event_flag_t;
 
@@ -73,7 +91,14 @@ static int g_patch_installed;
 static int g_fpkg_reboot_required;
 static pthread_t g_power_monitor_thread;
 static int g_power_monitor_started;
+/* Never release resident code while kernel and ShellCore hooks reference it. */
+static int g_shutdown_in_progress;
 static kernel_event_flag_t g_resume_gate = -1;
+
+int fpkg_manager_shutting_down(void)
+{
+    return __atomic_load_n(&g_shutdown_in_progress, __ATOMIC_ACQUIRE);
+}
 
 struct fpkg_resume_mount {
     uint64_t phase3_slot;
@@ -93,6 +118,7 @@ enum fpkg_patch_reuse {
 
 struct power_monitor_state {
     kernel_event_flag_t event_flag;
+    kernel_event_flag_t status_flag;
     int validation_required;
     int gate_closed;
     int resume_requested;
@@ -106,10 +132,13 @@ struct power_monitor_state {
     int security_flag_restore_pending;
     int no_retained_mounts;
     unsigned deferred_resume_polls;
+    int awake_seen;
+    int shutdown_from_state100;
 };
 
 static struct power_monitor_state g_power_monitor = {
     .event_flag = -1,
+    .status_flag = -1,
 };
 
 static int fpkg_manager_suspend(void);
@@ -192,8 +221,10 @@ static void clear_resume_shadow_state(struct power_monitor_state *monitor)
     monitor->early_resume_armed = 0;
 }
 
-/* Native encrypted FPKG mounts use the same callback. Only synthetic FD/FC
- * handle pairs need a shadow; leave the other callback arguments untouched. */
+/* Native retail/encrypted mounts use the same callback. Both synthetic FD/FC
+ * plaintext mounts and native AES-XTS debug PS5 FPKGs (0x13xxxxxx fake handles
+ * using synthetic A53IO indices 0xff/0xfe) retain a key pair and need a shadow;
+ * leave stock encrypted and legacy PS4 mounts untouched. */
 static int plaintext_resume_context(const struct fpkg_firmware_profile *profile,
                                      uint64_t context)
 {
@@ -206,7 +237,46 @@ static int plaintext_resume_context(const struct fpkg_firmware_profile *profile,
         return -1;
     int synthetic_xts = handles[0] == UINT32_MAX - 2U;
     int synthetic_cmac = handles[1] == UINT32_MAX - 3U;
-    return synthetic_xts == synthetic_cmac ? synthetic_xts : -1;
+    if(synthetic_xts || synthetic_cmac)
+        return synthetic_xts == synthetic_cmac ? 1 : -1;
+#if KSTUFF_KELF_NO_TF
+    /* Native AES-XTS debug PS5 FPKGs allocate 0x13<gen:16><idx+1:8> fake
+     * handles paired with synthetic A53IO indices (0xff / 0xfe) and are NOT
+     * flagged in gp_probe.legacy_fake_mask. */
+    int fake_xts = ((handles[0] & 0xff000000U) == 0x13000000U) &&
+                   (((handles[0] >> 8) & 0xffffU) != 0U) &&
+                   ((handles[0] & 0xffU) >= 1U) &&
+                   ((handles[0] & 0xffU) <= SHARED_FAKE_KEY_SLOTS);
+    int fake_cmac = ((handles[1] & 0xff000000U) == 0x13000000U) &&
+                    (((handles[1] >> 8) & 0xffffU) != 0U) &&
+                    ((handles[1] & 0xffU) >= 1U) &&
+                    ((handles[1] & 0xffU) <= SHARED_FAKE_KEY_SLOTS);
+    if(fake_xts && fake_cmac && (handles[0] & 0xffU) != (handles[1] & 0xffU))
+    {
+        uint32_t indices[2] = {0};
+        if(read_early_kernel(context + 0x38, indices, sizeof(indices)))
+            return -1;
+        if(indices[0] == 0xffU && indices[1] == 0xfeU)
+        {
+            uint32_t idx0 = (handles[0] & 0xffU) - 1U;
+            uint32_t idx1 = (handles[1] & 0xffU) - 1U;
+            if(kstuff_shared_area_kernel && idx0 < 63U && idx1 < 63U)
+            {
+                uint64_t legacy_mask = 0;
+                uint64_t mask_addr = kstuff_shared_area_kernel +
+                    __builtin_offsetof(struct shared_area_layout,
+                                       gp_probe.legacy_fake_mask);
+                if(read_early_u64(mask_addr, &legacy_mask))
+                    return -1;
+                uint64_t bits = (UINT64_C(1) << idx0) | (UINT64_C(1) << idx1);
+                if((legacy_mask & bits) == bits)
+                    return 0;
+            }
+            return 1;
+        }
+    }
+#endif
+    return 0;
 }
 
 static int collect_resume_args(const struct fpkg_firmware_profile *profile,
@@ -438,8 +508,12 @@ static int restore_resume_contexts(struct power_monitor_state *monitor)
         return -1;
     }
     monitor->early_resume_armed = 0;
-    klog_printf("kstuff-ng: fpkg-resume: original callback contexts restored mounts=%u\n",
-               monitor->resume_mount_count);
+    unsigned pending_workers = 0;
+    for(unsigned i = 0; i < monitor->resume_mount_count; ++i)
+        if(monitor->resume_mounts[i].worker_context)
+            ++pending_workers;
+    klog_printf("kstuff-ng: fpkg-resume: original callback contexts restored mounts=%u workers=%u\n",
+               monitor->resume_mount_count, pending_workers);
     return 0;
 }
 
@@ -453,6 +527,7 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
     if(!profile || resolve_fpkg_kekcall_target() ||
        query_plaintext_fpkg_count(&count) || count != monitor->resume_mount_count)
         return -1;
+    unsigned resumed_workers = 0;
     for(unsigned i = 0; i < monitor->resume_mount_count; ++i)
     {
         struct fpkg_resume_mount *mount = &monitor->resume_mounts[i];
@@ -472,9 +547,10 @@ static int resume_original_fpkg_workers(struct power_monitor_state *monitor)
            pending || (suspended & 1))
             return -1;
         mount->worker_context = 0;
+        ++resumed_workers;
     }
-    klog_printf("kstuff-ng: fpkg-resume: original FPKG I/O workers ready mounts=%u\n",
-               monitor->resume_mount_count);
+    klog_printf("kstuff-ng: fpkg-resume: original FPKG I/O workers ready mounts=%u workers=%u\n",
+               monitor->resume_mount_count, resumed_workers);
     clear_resume_shadow_state(monitor);
     return 0;
 }
@@ -581,88 +657,6 @@ static int install_msgbuf(uint32_t firmware)
                                 FPKG_PATCH_INSTALL, 1);
 }
 
-static int install_a53_write(struct fpkg_patch_transport *transport,
-                             uint32_t firmware, enum fpkg_target_type target)
-{
-    struct timespec started, finished;
-
-    if(fpkg_write_enable(transport, firmware, target))
-        return install_stage_failed("enable A53 WRITE_MEMORY worker", -1);
-    a53_transport_reset_stats();
-    int timed = clock_gettime(CLOCK_MONOTONIC, &started) == 0;
-    int result = fpkg_patch_run_target(transport, firmware, target,
-                                      FPKG_PATCH_INSTALL, 1);
-    if(timed && clock_gettime(CLOCK_MONOTONIC, &finished) == 0)
-    {
-        int64_t elapsed_ns =
-            (int64_t)(finished.tv_sec - started.tv_sec) * 1000000000LL +
-            (int64_t)(finished.tv_nsec - started.tv_nsec);
-        uint64_t elapsed_us = elapsed_ns > 0 ? (uint64_t)elapsed_ns / 1000 : 0;
-        uint64_t transactions = transport->transaction_count
-            ? transport->transaction_count(transport->context) : 0;
-        klog_printf("kstuff-ng: fpkg: A53 WRITE result=%d elapsed_us=%lu requests=%lu\n",
-               result, (unsigned long)elapsed_us,
-               (unsigned long)transactions);
-    }
-    return result;
-}
-
-static int install_sdbgp(uint32_t system_firmware)
-{
-    char version[160];
-    struct fpkg_patch_transport transport;
-    enum fpkg_target_type local_target = FPKG_TARGET_ANY;
-    if(system_firmware <= 0x11400000U &&
-       detect_console_target(&local_target))
-        return -1;
-    const int direct_write = local_target == FPKG_TARGET_RETAIL;
-    const struct a53_transport_options options = {
-        .persistent = 1,
-        .batch = 1,
-        .mixed_io = 1,
-        .target = local_target,
-    };
-
-    if(a53_transport_initialize(&options))
-        return install_stage_failed("initialize grouped SDBGP transport",
-                                    -1);
-    uint32_t firmware = system_firmware;
-    enum fpkg_target_type target = local_target;
-    if(!direct_write)
-    {
-        if(a53_transport_get_version(version, sizeof(version)))
-            return install_stage_failed("read A53 firmware identity", -1);
-        uint32_t a53_firmware = a53_transport_parse_release(version);
-        firmware = a53_firmware ? a53_firmware : system_firmware;
-        target = fpkg_patch_parse_target(version);
-        if(a53_firmware && a53_firmware != system_firmware)
-        {
-            klog_printf("kstuff-ng: fpkg: [!] A53/system firmware mismatch: A53=0x%08x system=0x%08x\n",
-                   a53_firmware, system_firmware);
-            return -1;
-        }
-    }
-    if(!fpkg_patch_target_supported(firmware, target))
-    {
-        klog_printf("kstuff-ng: fpkg: [!] no SDBGP FPKG profile for firmware 0x%08x target %s\n",
-               firmware, fpkg_patch_target_name(target));
-        return -1;
-    }
-    a53_transport_reset_stats();
-    a53_transport_make_fpkg(&transport, 1, firmware);
-    transport.quiet_mode = 1;
-    if(!transport.publish_code)
-        return install_stage_failed(
-            "validate cross-core SDBGP publication layout", -1);
-    if(firmware <= 0x11400000U)
-        return install_a53_write(&transport, firmware, target);
-    if(a53_transport_enable_grouped_fpkg(
-            &transport, FPKG_GROUPED_WRITE_LIMIT))
-        return install_stage_failed("enable grouped FPKG transport", -1);
-    return fpkg_patch_run_target(&transport, firmware, target,
-                                FPKG_PATCH_INSTALL, 1);
-}
-
 static int install_patch(void)
 {
     uint32_t firmware = kernel_get_fw_version() & 0xffff0000U;
@@ -675,8 +669,7 @@ static int install_patch(void)
     }
     if(g_fpkg_reboot_required)
         return FPKG_PATCH_REBOOT_REQUIRED;
-    return firmware < 0x11600000U
-           ? install_sdbgp(firmware) : install_msgbuf(firmware);
+    return install_msgbuf(firmware);
 }
 
 static int run_install_locked(void)
@@ -689,7 +682,17 @@ static int run_install_locked(void)
      * kernel R/W pipe. Keep ShellUI patching out until transport shutdown. */
     kstuff_krw_lock();
     a53_transport_shutdown();
+    struct timespec diag_ts0, diag_ts1;
+    clock_gettime(CLOCK_MONOTONIC, &diag_ts0);
     result = install_patch();
+    clock_gettime(CLOCK_MONOTONIC, &diag_ts1);
+    {
+        const int64_t diag_ns = (int64_t)(diag_ts1.tv_sec - diag_ts0.tv_sec) * 1000000000LL
+                              + (int64_t)(diag_ts1.tv_nsec - diag_ts0.tv_nsec);
+        const uint64_t diag_ms = diag_ns > 0 ? (uint64_t)(diag_ns / 1000000LL) : 0;
+        klog_printf("kstuff-ng: DIAG INSTALL result=%d total_ms=%lu\n",
+                    result, (unsigned long)diag_ms);
+    }
     a53_transport_shutdown();
     kstuff_krw_unlock();
     /* A transport may report an uncertain A53 state while returning a
@@ -719,15 +722,82 @@ static int system_state_allows_fpkg(unsigned state)
            state == SYSTEM_STATE_MAIN_ON_STANDBY;
 }
 
+static int system_status_requests_standby(uint64_t status)
+{
+    return (status & SYSTEM_STATUS_ENTER_STANDBY_REQUEST) != 0 &&
+           (status & (SYSTEM_STATUS_TURN_OFF_REQUEST |
+                      SYSTEM_STATUS_REBOOT_REQUEST)) == 0;
+}
+
+/* Full power-off and reboot both end the session. Only trigger on explicit
+ * SHUTDOWN_ON_GOING (100) or TURN_OFF/REBOOT request bits (0x100/0x200);
+ * ShellUI also sets 0x200000 when entering Rest Mode while state is still
+ * WORKING (1000) and ENTER_STANDBY_REQUEST (0x400) is not set. */
+static int system_status_requests_full_shutdown(unsigned state, uint64_t status)
+{
+    if(state == SYSTEM_STATE_SHUTDOWN_ON_GOING)
+        return 1;
+    return (status & (SYSTEM_STATUS_TURN_OFF_REQUEST |
+                      SYSTEM_STATUS_REBOOT_REQUEST)) != 0;
+}
+
+static int open_named_state_flag(const char *name,
+                                 kernel_event_flag_t *event_flag,
+                                 uint64_t *pattern)
+{
+    *event_flag = -1;
+    if(sceKernelOpenEventFlag(event_flag, name) < 0)
+        return -1;
+    if(sceKernelPollEventFlag(*event_flag, EVENT_FLAG_ALL_BITS,
+                              EVENT_FLAG_WAITMODE_OR, pattern) < 0)
+    {
+        sceKernelCloseEventFlag(*event_flag);
+        *event_flag = -1;
+        return -1;
+    }
+    return 0;
+}
+
+static int open_system_state_flag(kernel_event_flag_t *event_flag,
+                                  uint64_t *pattern)
+{
+    return open_named_state_flag(SYSTEM_STATE_FLAG_NAME, event_flag, pattern);
+}
+
+static int open_system_status_flag(kernel_event_flag_t *event_flag,
+                                   uint64_t *pattern)
+{
+    return open_named_state_flag(SYSTEM_STATUS_FLAG_NAME, event_flag, pattern);
+}
+
+static int system_snapshot_allows_fpkg(struct power_monitor_state *monitor)
+{
+    uint64_t pattern = 0;
+    uint64_t status = 0;
+    if(monitor->event_flag < 0 ||
+       sceKernelPollEventFlag(monitor->event_flag, EVENT_FLAG_ALL_BITS,
+                              EVENT_FLAG_WAITMODE_OR, &pattern) < 0)
+        return 0;
+    unsigned state = system_state(pattern);
+    if(!system_state_allows_fpkg(state))
+        return 0;
+    if(monitor->status_flag >= 0 &&
+       sceKernelPollEventFlag(monitor->status_flag, EVENT_FLAG_ALL_BITS,
+                              EVENT_FLAG_WAITMODE_OR, &status) == 0 &&
+       system_status_requests_full_shutdown(state, status))
+        return 0;
+    return 1;
+}
+
 /* Zero means ready was published.  A positive result means installation
  * completed but the system left WORKING before readiness could be enabled;
  * the monitor should wait for the next stable WORKING state. */
-static int restore_fpkg_ready(kernel_event_flag_t event_flag, int reuse_verified_patch)
+static int restore_fpkg_ready(struct power_monitor_state *monitor,
+                              int reuse_verified_patch)
 {
     int result;
     int state_changed = 0;
     int ready_publish_failed;
-    uint64_t pattern = 0;
 
     pthread_mutex_lock(&g_fpkg_mutex);
     if(publish_ready(0))
@@ -749,10 +819,7 @@ static int restore_fpkg_ready(kernel_event_flag_t event_flag, int reuse_verified
         notify("Installing FPKG patch. Please wait...");
         result = run_install_locked();
     }
-    if(g_patch_installed
-    && (sceKernelPollEventFlag(event_flag, EVENT_FLAG_ALL_BITS,
-                               EVENT_FLAG_WAITMODE_OR, &pattern) < 0
-     || !system_state_allows_fpkg(system_state(pattern))))
+    if(g_patch_installed && !system_snapshot_allows_fpkg(monitor))
     {
         /* Keep the gate closed if suspend started during the slow A53
          * transaction.  A later stable WORKING sample may safely recheck. */
@@ -809,126 +876,227 @@ static int fpkg_manager_suspend(void)
     return result;
 }
 
-enum {
-    KERNEL_LIST_LIMIT = 512U,
-    PROC_THREADS = 0x10U,
-    PROC_PID = 0xbcU,
-    THREAD_NEXT = 0x10U,
-    THREAD_WCHAN = 0xf8U,
-    THREAD_WMESG = 0x100U,
-    THREAD_NVCSW = 0x220U,
-    THREAD_RUNTIME = 0x238U,
-    THREAD_NAME = 0x294U,
-    SETTLE_THREADS_MAX = 32U,
-    SETTLE_IDLE_POLLS = 15U,
-    SETTLE_IDLE_POLLS_AFTER_ACTIVE = 20U,
-    SETTLE_BLIND_POLLS = 100U,
-    /* The ShellCore gate gives up after 60 s and the install can take over 20 s of it. */
-    SETTLE_MAX_POLLS = 250U,
-};
 
-struct settle_thread {
+/* On FW 11.60+, MSGBUF FPKG reinstallation triggers mp4_coredump_entry
+ * (IODUMP), which stalls A53 IPC. After S4 Rest Mode wake with multiple
+ * swapped-out apps (e.g. a media app plus a suspended PS5 FPKG), SceSysCore
+ * runs APPSWAP concurrently while forceResumeAllApps() is held at our gate
+ * and finishes with a53mm_restore_context_locked -> a53mm_switch_app. If
+ * a53mm_switch_app collides with an active IODUMP, it times out (EAGAIN) and
+ * triggers an A53MM assertion panic. Wait for kernel APPSWAP and A53MM
+ * worker threads in proc0 to settle before starting MSGBUF IODUMP. */
+struct appswap_thread_sample {
     uint64_t td;
-    int swap_io;
-    uint64_t wchan, wmesg, nvcsw, runtime;
+    uint64_t wchan;
+    uint64_t wmesg;
+    uint64_t nvcsw;
+    uint64_t runtime;
+    int is_swap_io;
 };
 
-/* Returns 1 if the thread ran since the last sample, or is not parked. */
-static int settle_thread_active(struct settle_thread *thread)
+static int is_valid_kptr64(uint64_t addr)
 {
-    struct settle_thread now = *thread;
-    if(read_early_u64(now.td + THREAD_WCHAN, &now.wchan) ||
-       read_early_u64(now.td + THREAD_WMESG, &now.wmesg) ||
-       read_early_u64(now.td + THREAD_NVCSW, &now.nvcsw) ||
-       read_early_u64(now.td + THREAD_RUNTIME, &now.runtime))
-        return 0;
-    int active = !now.wchan || now.wchan != thread->wchan ||
-                 now.wmesg != thread->wmesg || now.nvcsw != thread->nvcsw ||
-                 now.runtime != thread->runtime;
-    *thread = now;
-    if(!active && now.swap_io)
-    {
-        /* Any other wait message means a swap transfer is still in flight. */
-        char message[7] = {0};
-        active = read_early_kernel(now.wmesg, message, sizeof(message)) ||
-                 memcmp(message, "SWPIO0", sizeof(message)) != 0;
-    }
-    return active;
+    return addr >= UINT64_C(0xffff800000000000) && (addr & 7U) == 0;
 }
 
-static unsigned collect_settle_threads(struct settle_thread *threads)
+static int sample_appswap_thread(struct appswap_thread_sample *s,
+                                 int *active_out)
 {
-    uint64_t proc = 0, td = 0;
-    if(!KERNEL_ADDRESS_ALLPROC ||
-       read_early_u64((uint64_t)KERNEL_ADDRESS_ALLPROC, &proc))
-        return 0;
-    for(unsigned i = 0;; ++i)
+    uint64_t wchan = 0, wmesg = 0, nvcsw = 0, runtime = 0;
+    if(kernel_copyout((intptr_t)(s->td + 0xf8U), &wchan, sizeof(wchan)) ||
+       kernel_copyout((intptr_t)(s->td + 0x100U), &wmesg, sizeof(wmesg)) ||
+       kernel_copyout((intptr_t)(s->td + 0x220U), &nvcsw, sizeof(nvcsw)) ||
+       kernel_copyout((intptr_t)(s->td + 0x238U), &runtime, sizeof(runtime)))
+        return -1;
+    int active = 0;
+    if(!wchan || wchan != s->wchan || wmesg != s->wmesg ||
+       nvcsw != s->nvcsw || runtime != s->runtime)
+        active = 1;
+    if(!active && s->is_swap_io)
     {
-        uint32_t pid = 0;
-        if(i == KERNEL_LIST_LIMIT || (proc >> 48) != 0xffff ||
-           read_early_kernel(proc + PROC_PID, &pid, sizeof(pid)))
-            return 0;
-        if(!pid)
-            break;
-        if(read_early_u64(proc, &proc))
-            return 0;
+        char msg[8] = {0};
+        if(wmesg < UINT64_C(0xffff800000000000) ||
+           kernel_copyout((intptr_t)wmesg, msg, 7) ||
+           strcmp(msg, "SWPIO0") != 0)
+            active = 1;
     }
-    if(read_early_u64(proc + PROC_THREADS, &td))
+    s->wchan = wchan;
+    s->wmesg = wmesg;
+    s->nvcsw = nvcsw;
+    s->runtime = runtime;
+    *active_out = active;
+    return 0;
+}
+
+static unsigned collect_appswap_threads_locked(struct appswap_thread_sample *out,
+                                               unsigned cap)
+{
+    uint64_t proc = 0;
+    if(!KERNEL_ADDRESS_ALLPROC ||
+       kernel_copyout((intptr_t)KERNEL_ADDRESS_ALLPROC, &proc, sizeof(proc)))
         return 0;
-    unsigned count = 0;
-    for(unsigned i = 0; i < KERNEL_LIST_LIMIT && count < SETTLE_THREADS_MAX &&
-                        (td >> 48) == 0xffff; ++i)
+    uint64_t proc0 = 0;
+    for(unsigned i = 0; i < 512U && is_valid_kptr64(proc); ++i)
     {
-        char name[20] = {0};
-        if(read_early_kernel(td + THREAD_NAME, name, sizeof(name) - 1))
+        uint32_t pid = ~0U;
+        if(kernel_copyout((intptr_t)(proc + 0xbcU), &pid, sizeof(pid)))
             break;
-        int swap_io = strcmp(name, "SceAppswapIo") == 0;
-        if(swap_io || strncmp(name, "SceAppswapComp", 14) == 0 ||
-           strncmp(name, "SceTaskQ: a53mm", 15) == 0)
-            threads[count++] = (struct settle_thread){.td = td, .swap_io = swap_io};
-        if(read_early_u64(td + THREAD_NEXT, &td))
+        if(pid == 0U)
+        {
+            proc0 = proc;
             break;
+        }
+        uint64_t next = 0;
+        if(kernel_copyout((intptr_t)proc, &next, sizeof(next)))
+            break;
+        proc = next;
+    }
+    if(!proc0)
+        return 0;
+
+    uint64_t td = 0;
+    if(kernel_copyout((intptr_t)(proc0 + 0x10U), &td, sizeof(td)))
+        return 0;
+
+    unsigned count = 0;
+    for(unsigned i = 0; i < 512U && count < cap && is_valid_kptr64(td); ++i)
+    {
+        char name[24];
+        memset(name, 0, sizeof(name));
+        if(kernel_copyout((intptr_t)(td + 0x294U), name, 20) == 0)
+        {
+            int is_io = strcmp(name, "SceAppswapIo") == 0;
+            if(is_io ||
+               strncmp(name, "SceAppswapComp", 14) == 0 ||
+               strstr(name, "a53mm") != NULL)
+            {
+                struct appswap_thread_sample *s = &out[count];
+                memset(s, 0, sizeof(*s));
+                s->td = td;
+                s->is_swap_io = is_io;
+                int dummy = 0;
+                if(sample_appswap_thread(s, &dummy) == 0)
+                {
+                    ++count;
+                    klog_printf("kstuff-ng: fpkg-resume: tracking kernel thread \"%s\" nvcsw=%llu\n",
+                                name, (unsigned long long)s->nvcsw);
+                }
+            }
+        }
+        uint64_t next_td = 0;
+        if(kernel_copyout((intptr_t)(td + 0x10U), &next_td, sizeof(next_td)))
+            break;
+        td = next_td;
     }
     return count;
 }
 
-/* Waking with swapped-out apps restores their A53 contexts. If our install's coredump IPC overlaps that, a53mm times out and panics, so let those kernel threads go idle first.
- * Returns 1 if the console left an awake state while waiting. */
-static int wait_for_app_swap_idle(kernel_event_flag_t event_flag)
+/* Returns 0 when APPSWAP/A53MM are settled (or unavailable / timed out),
+ * or 1 if the system left an awake state during the wait. */
+static int wait_for_appswap_a53mm_idle(struct power_monitor_state *monitor)
 {
-    struct settle_thread threads[SETTLE_THREADS_MAX];
+    enum {
+        APPSWAP_TRACK_MAX = 32U,
+        APPSWAP_IDLE_POLLS_INITIAL = 15U,
+        APPSWAP_IDLE_POLLS_AFTER_ACTIVE = 20U,
+        /* The ShellCore gate gives up after 60 s and a 14.23 alias-L2
+         * install takes about 21 s, so leave room for both. */
+        APPSWAP_MAX_WAIT_POLLS = 250U,
+        /* Used when no worker thread was found (unknown thread layout). */
+        APPSWAP_BLIND_WAIT_POLLS = 100U,
+        /* 14.40/14.42: do not release forceResumeAllApps while APPSWAP/A53MM
+         * restore may still be running. A premature release was followed by
+         * A53 ZCN errors and a wedged storage stack on 14.42. Keep a longer
+         * quiet window and a minimum hold (100 ms poll tick), while capping
+         * max wait at 30 s so APPSWAP wait + A53 reinstall fit inside the
+         * 60 s ShellCore gate timeout. */
+        APPSWAP_SLOW_QUIET_POLLS = 50U,
+        APPSWAP_SLOW_MIN_HOLD_POLLS = 150U,
+        APPSWAP_SLOW_MAX_WAIT_POLLS = 300U,
+    };
+    const uint32_t fw = kernel_get_fw_version() >> 16;
+    const int slow_wake = fw == 0x1440U || fw == 0x1442U;
+    const unsigned initial_polls = slow_wake ? APPSWAP_SLOW_QUIET_POLLS
+                                             : APPSWAP_IDLE_POLLS_INITIAL;
+    const unsigned after_active_polls = slow_wake ? APPSWAP_SLOW_QUIET_POLLS
+                                                  : APPSWAP_IDLE_POLLS_AFTER_ACTIVE;
+    const unsigned min_hold_polls = (fw == 0x1442U) ? APPSWAP_SLOW_MIN_HOLD_POLLS : 0U;
+    const unsigned max_wait_polls = slow_wake ? APPSWAP_SLOW_MAX_WAIT_POLLS
+                                              : APPSWAP_MAX_WAIT_POLLS;
+    struct appswap_thread_sample threads[APPSWAP_TRACK_MAX];
     kstuff_krw_lock();
-    unsigned count = collect_settle_threads(threads);
+    unsigned count = collect_appswap_threads_locked(threads, APPSWAP_TRACK_MAX);
     kstuff_krw_unlock();
-    unsigned target = count ? SETTLE_IDLE_POLLS : SETTLE_BLIND_POLLS;
-    unsigned quiet = 0, polls = 0;
-    while(quiet < target && polls < SETTLE_MAX_POLLS)
+    if(!count)
+        klog_printf("kstuff-ng: fpkg-resume: [!] no APPSWAP/A53MM threads found; using a fixed %u ms wait\n",
+                    APPSWAP_BLIND_WAIT_POLLS * (POWER_POLL_INTERVAL_US / 1000U));
+
+    unsigned quiet_polls = 0;
+    unsigned active_polls = 0;
+    unsigned total_polls = 0;
+    int saw_active = 0;
+    int logged_waiting = 0;
+
+    while(total_polls < max_wait_polls)
     {
-        uint64_t pattern = 0;
-        if(sceKernelPollEventFlag(event_flag, EVENT_FLAG_ALL_BITS,
-                                  EVENT_FLAG_WAITMODE_OR, &pattern) < 0 ||
-           !system_state_allows_fpkg(system_state(pattern)))
+        if(!system_snapshot_allows_fpkg(monitor))
             return 1;
-        int active = 0;
+
+        usleep(POWER_POLL_INTERVAL_US);
+        ++total_polls;
+
+        int any_active = 0;
         kstuff_krw_lock();
         for(unsigned i = 0; i < count; ++i)
-            active |= settle_thread_active(&threads[i]);
+        {
+            int active = 0;
+            if(sample_appswap_thread(&threads[i], &active) == 0 && active)
+                any_active = 1;
+        }
         kstuff_krw_unlock();
-        /* The first sample only sets the baseline. */
-        if(active && polls)
-            target = SETTLE_IDLE_POLLS_AFTER_ACTIVE;
-        quiet = active ? 0 : quiet + 1;
-        ++polls;
-        usleep(POWER_POLL_INTERVAL_US);
+
+        if(any_active)
+        {
+            saw_active = 1;
+            ++active_polls;
+            quiet_polls = 0;
+            if(!logged_waiting)
+            {
+                logged_waiting = 1;
+                klog_printf("kstuff-ng: fpkg-resume: waiting for APPSWAP/A53MM restore to settle (threads=%u)\n",
+                            count);
+            }
+        }
+        else
+        {
+            ++quiet_polls;
+            unsigned target = !count ? APPSWAP_BLIND_WAIT_POLLS
+                            : saw_active ? after_active_polls
+                                         : initial_polls;
+            if(quiet_polls >= target && total_polls >= min_hold_polls)
+            {
+                klog_printf("kstuff-ng: fpkg-resume: APPSWAP/A53MM settled after %u ms (active_polls=%u, threads=%u, min_hold_polls=%u)\n",
+                            total_polls * (POWER_POLL_INTERVAL_US / 1000U),
+                            active_polls, count, min_hold_polls);
+                return 0;
+            }
+        }
     }
-    klog_printf("kstuff-ng: fpkg-resume: app swap %s after %u ms threads=%u\n",
-                quiet >= target ? "settled" : "still busy; continuing",
-                polls * (POWER_POLL_INTERVAL_US / 1000U), count);
+
+    klog_printf("kstuff-ng: fpkg-resume: APPSWAP/A53MM wait cap reached after %u ms (active_polls=%u, min_hold_polls=%u)\n",
+                total_polls * (POWER_POLL_INTERVAL_US / 1000U), active_polls,
+                min_hold_polls);
     return 0;
 }
 
 static int fpkg_manager_resume(struct power_monitor_state *monitor)
 {
+    /* Only a cleanly rejected SUSPEND_PREPARE (where S3 never happened) may
+     * reuse the existing A53 FPKG patch. Real S3 Rest Mode resets the A53
+     * co-processor back to stock firmware, so skipping reinstall leaves stock
+     * A53 active and triggers ec:0x2c / a53error=0x5 / EIO storms on the first
+     * FPKG read after wake (observed on both 14.23 #43 and 14.42 #56).
+     * Wait for APPSWAP/A53MM to settle first, then reinstall the A53 patch. */
     int reuse = monitor->patch_reuse == FPKG_PATCH_REUSE_REJECTED &&
                 !monitor->early_resume_failed && !monitor->resume_mount_count;
     monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
@@ -936,31 +1104,16 @@ static int fpkg_manager_resume(struct power_monitor_state *monitor)
                 reuse ? "preparation rejected; reusing verified FPKG patch"
                       : "manager: validation begin");
     if(!reuse && monitor->resume_requested == FPKG_RESUME_REQUEST &&
-       (kernel_get_fw_version() >> 16) >= 0x1160U &&
-       wait_for_app_swap_idle(monitor->event_flag))
-        return 1;
-    int result = restore_fpkg_ready(monitor->event_flag, reuse);
+       (kernel_get_fw_version() & 0xffff0000U) >= 0x11600000U)
+    {
+        if(wait_for_appswap_a53mm_idle(monitor))
+            return 1;
+    }
+    int result = restore_fpkg_ready(monitor, reuse);
     if(!result)
         monitor->patch_reuse = FPKG_PATCH_REUSE_VERIFIED;
     klog_printf("kstuff-ng: fpkg-resume: manager: validation end rc=%d\n", result);
-    load_stamp("fpkg validation end");
     return result;
-}
-
-static int open_system_state_flag(kernel_event_flag_t *event_flag,
-                                  uint64_t *pattern)
-{
-    *event_flag = -1;
-    if(sceKernelOpenEventFlag(event_flag, SYSTEM_STATE_FLAG_NAME) < 0)
-        return -1;
-    if(sceKernelPollEventFlag(*event_flag, EVENT_FLAG_ALL_BITS,
-                              EVENT_FLAG_WAITMODE_OR, pattern) < 0)
-    {
-        sceKernelCloseEventFlag(*event_flag);
-        *event_flag = -1;
-        return -1;
-    }
-    return 0;
 }
 
 static void power_monitor_fail_closed(struct power_monitor_state *monitor,
@@ -987,11 +1140,7 @@ static void complete_resume_gate_request(struct power_monitor_state *monitor,
         return;
     if(ready && monitor->resume_requested != FPKG_SUSPEND_PREPARE)
     {
-        uint64_t pattern = 0;
-        if(monitor->event_flag < 0 ||
-           sceKernelPollEventFlag(monitor->event_flag, EVENT_FLAG_ALL_BITS,
-                                   EVENT_FLAG_WAITMODE_OR, &pattern) < 0 ||
-           !system_state_allows_fpkg(system_state(pattern)))
+        if(!system_snapshot_allows_fpkg(monitor))
         {
             ready = 0;
             monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
@@ -1013,6 +1162,56 @@ static void complete_resume_gate_request(struct power_monitor_state *monitor,
                monitor->resume_requested, ready ? "confirmed" : "denied");
     monitor->resume_requested = 0;
     monitor->completion_bits = 0;
+}
+
+/* Pending ShellCore gates can otherwise wait for their 5 s suspend or
+ * 60 s resume timeout while power-off is underway. Reject only via event
+ * flags: no A53, mount, security flag, or regular resume activity. */
+static void reject_power_gate_for_shutdown(struct power_monitor_state *monitor)
+{
+    if(g_resume_gate < 0)
+        return;
+
+    /* Some requests were already claimed and their request bit cleared;
+     * a failed SetEventFlag can also leave a completion for retry. */
+    if(monitor->resume_requested)
+    {
+        monitor->completion_bits = FPKG_RESUME_ACK |
+                                   FPKG_RESUME_FAILED | FPKG_RESUME_IDLE;
+        complete_resume_gate_request(monitor, 0);
+        return;
+    }
+    if(monitor->completion_bits)
+    {
+        /* Defensive case: a pending ACK with no tracked request must not
+         * retain READY or retry as a successful resume on shutdown. */
+        monitor->completion_bits = FPKG_RESUME_ACK |
+                                   FPKG_RESUME_FAILED | FPKG_RESUME_IDLE;
+        if(!sceKernelSetEventFlag(g_resume_gate, monitor->completion_bits))
+            monitor->completion_bits = 0;
+        return;
+    }
+
+    uint64_t pending = 0;
+    if(sceKernelPollEventFlag(g_resume_gate, FPKG_POWER_REQUESTS,
+                               EVENT_FLAG_WAITMODE_OR, &pending) < 0)
+        return;
+    pending &= FPKG_POWER_REQUESTS;
+    if(!pending)
+        return;
+
+    if(sceKernelClearEventFlag(g_resume_gate,
+                              ~(FPKG_POWER_REQUESTS | FPKG_RESUME_IDLE)))
+    {
+        /* FAILED must accompany ACK: stale READY must never authorize thaw. */
+        (void)sceKernelSetEventFlag(g_resume_gate, FPKG_RESUME_ACK |
+                                                   FPKG_RESUME_FAILED |
+                                                   FPKG_RESUME_IDLE);
+        return;
+    }
+    monitor->resume_requested = (int)pending;
+    monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
+    complete_resume_gate_request(monitor, 0);
 }
 
 static int restore_sleep_security_flag(struct power_monitor_state *monitor)
@@ -1091,6 +1290,14 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
     }
     if(request == FPKG_RESUME_REQUEST && !working)
     {
+        /* Before the first awake observation the payload is still starting
+         * with the OS. Wait for WORKING/MAIN_ON_STANDBY instead of denying a
+         * boot-time request with EIO. */
+        if(!monitor->awake_seen)
+        {
+            monitor->deferred_resume_polls = 0;
+            return;
+        }
         /* Give OnResume a bounded grace window to publish WORKING or
          * MAIN_ON_STANDBY. If the system stays in a non-awake state, deny the
          * request explicitly so IDLE is restored instead of stranding
@@ -1102,10 +1309,11 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
                                    ~(FPKG_POWER_REQUESTS | FPKG_RESUME_IDLE)))
         {
             (void)sceKernelSetEventFlag(g_resume_gate,
-                FPKG_RESUME_ACK | FPKG_RESUME_FAILED);
+                FPKG_RESUME_ACK | FPKG_RESUME_FAILED | FPKG_RESUME_IDLE);
             return;
         }
         monitor->resume_requested = (int)request;
+        monitor->no_retained_mounts = 0;
         monitor->patch_reuse = FPKG_PATCH_REUSE_NONE;
         if(state == ~0U)
             klog_printf("kstuff-ng: fpkg-resume: [!] denying resume request; system state unavailable\n");
@@ -1120,10 +1328,11 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
                                ~(FPKG_POWER_REQUESTS | FPKG_RESUME_IDLE)))
     {
         (void)sceKernelSetEventFlag(g_resume_gate,
-            FPKG_RESUME_ACK | FPKG_RESUME_FAILED);
+            FPKG_RESUME_ACK | FPKG_RESUME_FAILED | FPKG_RESUME_IDLE);
         return;
     }
     monitor->resume_requested = (int)request;
+    monitor->no_retained_mounts = 0;
     if(request == FPKG_SUSPEND_PREPARE)
     {
         if(monitor->security_flag_restore_pending)
@@ -1189,10 +1398,16 @@ static void poll_power_gate_request(struct power_monitor_state *monitor,
         /* The mount owns the callback entries. Once its key-pair lifetime
          * ends, saved entry addresses may already have been freed. */
         clear_resume_shadow_state(monitor);
-        /* The patch is reinstalled on every wake. Resuming apps before that is done could collide with the A53 install. */
+        if(request == FPKG_SUSPEND_CANCEL)
+        {
+            monitor->validation_required = 1;
+            return;
+        }
+        /* The patch is reinstalled after every wake, also without a retained
+         * mount. Keep holding app resume until that is done: releasing the
+         * gate here lets a suspended app collide with the A53 transaction. */
+        klog_printf("kstuff-ng: fpkg-resume: no retained FPKG mounts; holding app resume\n");
         monitor->validation_required = 1;
-        if(request == FPKG_RESUME_REQUEST)
-            klog_printf("kstuff-ng: fpkg-resume: no retained FPKG mounts; holding app resume\n");
         return;
     }
     if(monitor->resume_mount_count && count != monitor->resume_mount_count)
@@ -1228,17 +1443,24 @@ static void *power_monitor_main(void *arg)
 {
     struct power_monitor_state *monitor = arg;
     unsigned previous_state = ~0U;
+    uint64_t previous_status = ~0ULL;
 
     for(;;)
     {
         uint64_t pattern = 0;
+        uint64_t status = 0;
 
         if(monitor->event_flag < 0)
         {
             if(open_system_state_flag(&monitor->event_flag, &pattern))
             {
-                power_monitor_fail_closed(monitor, 0);
-                poll_power_gate_request(monitor, 0, ~0U);
+                /* If shutdown was already seen, do not fall back into A53
+                 * cleanup when SceSystemStateMgrInfo disappears during off. */
+                if(!fpkg_manager_shutting_down())
+                {
+                    power_monitor_fail_closed(monitor, 0);
+                    poll_power_gate_request(monitor, 0, ~0U);
+                }
                 usleep(POWER_POLL_INTERVAL_US);
                 continue;
             }
@@ -1248,22 +1470,83 @@ static void *power_monitor_main(void *arg)
                                        EVENT_FLAG_WAITMODE_OR,
                                        &pattern) < 0)
         {
-            power_monitor_fail_closed(monitor, 0);
+            /* Preserve a previously observed shutdown across a lost event
+             * handle; only an actual WORKING observation may lift the guard. */
+            if(!fpkg_manager_shutting_down())
+            {
+                power_monitor_fail_closed(monitor, 0);
+                poll_power_gate_request(monitor, 0, ~0U);
+            }
             sceKernelCloseEventFlag(monitor->event_flag);
             monitor->event_flag = -1;
-            poll_power_gate_request(monitor, 0, ~0U);
             usleep(POWER_POLL_INTERVAL_US);
             continue;
         }
 
-        unsigned state = system_state(pattern);
-        int working = system_state_allows_fpkg(state);
-        if(state != previous_state)
+        /* SceSystemStateMgrStatus reports power requests before the state value
+         * always changes. Poll it best-effort; if it is unavailable the
+         * monitor still works from SceSystemStateMgrInfo alone. */
+        if(monitor->status_flag < 0)
         {
-            klog_printf("kstuff-ng: fpkg-resume: manager: state=%u pattern=0x%llx\n",
-                       state, (unsigned long long)pattern);
-            previous_state = state;
+            if(open_system_status_flag(&monitor->status_flag, &status) != 0)
+                monitor->status_flag = -1;
         }
+        else if(sceKernelPollEventFlag(monitor->status_flag,
+                                       EVENT_FLAG_ALL_BITS,
+                                       EVENT_FLAG_WAITMODE_OR, &status) < 0)
+        {
+            sceKernelCloseEventFlag(monitor->status_flag);
+            monitor->status_flag = -1;
+            status = 0;
+        }
+
+        unsigned state = system_state(pattern);
+        int standby_request = system_status_requests_standby(status);
+        int full_shutdown = system_status_requests_full_shutdown(state, status);
+        int working = system_state_allows_fpkg(state) && !full_shutdown;
+        int was_shutting_down = fpkg_manager_shutting_down();
+        if(state == SYSTEM_STATE_SHUTDOWN_ON_GOING)
+            monitor->shutdown_from_state100 = 1;
+        else if(state == SYSTEM_STATE_WORKING && !standby_request)
+            monitor->shutdown_from_state100 = 0;
+        /* A later OFF/unknown state must not release shutdown quiescence.
+         * Resume only after the OS explicitly reports WORKING again, or when
+         * an explicit rest-mode standby request/state identifies rest. */
+        int shutting_down = full_shutdown ||
+                            (was_shutting_down &&
+                             (monitor->shutdown_from_state100 ||
+                              (state != SYSTEM_STATE_WORKING &&
+                               state != SYSTEM_STATE_MAIN_ON_STANDBY &&
+                               !standby_request)));
+        if(working || state == SYSTEM_STATE_MAIN_ON_STANDBY)
+            monitor->awake_seen = 1;
+        /* Publish before logging or any further work. */
+        __atomic_store_n(&g_shutdown_in_progress, shutting_down, __ATOMIC_RELEASE);
+        if(state != previous_state || status != previous_status)
+        {
+            klog_printf("kstuff-ng: fpkg-resume: manager: state=%u status=0x%llx pattern=0x%llx\n",
+                       state, (unsigned long long)status,
+                       (unsigned long long)pattern);
+            previous_state = state;
+            previous_status = status;
+        }
+        if(shutting_down)
+        {
+            if(!was_shutting_down)
+            {
+                klog_printf("kstuff-ng: lifecycle: SHUTDOWN_ON_GOING; "
+                            "closing FPKG readiness and A53 transport\n");
+                power_monitor_fail_closed(monitor, 0);
+            }
+            /* Full shutdown is not rest. Leave resident hooks mapped and
+             * reject outstanding gate requests so ShellCore never waits 60 s. */
+            reject_power_gate_for_shutdown(monitor);
+            usleep(POWER_POLL_INTERVAL_US);
+            continue;
+        }
+        if(was_shutting_down)
+            klog_printf("kstuff-ng: lifecycle: left SHUTDOWN_ON_GOING; "
+                        "monitor resumed state=%u\n", state);
         /* WORKING or MAIN_ON_STANDBY is published inside OnResume. Do not
          * start an A53 transaction there: it can occupy this sole request
          * consumer before ShellCore reaches the gate. Consume app-resume
@@ -1272,19 +1555,20 @@ static void *power_monitor_main(void *arg)
         poll_power_gate_request(monitor, working, state);
         if(!working)
         {
-            power_monitor_fail_closed(monitor, 1);
+            if(state == SYSTEM_STATE_INITIALIZING ||
+               state == SYSTEM_STATE_INVALID)
+                power_monitor_fail_closed(monitor, 0);
+            else
+                power_monitor_fail_closed(monitor, 1);
         }
         else if(!monitor->security_flag_restore_pending &&
                 monitor->validation_required && !monitor->await_resume_request)
         {
-            /* Recheck WORKING immediately before touching the A53 transport.
-             * The request is already serialized after OnResume. */
-            int rc = sceKernelPollEventFlag(monitor->event_flag,
-                                            EVENT_FLAG_ALL_BITS,
-                                            EVENT_FLAG_WAITMODE_OR, &pattern);
-            if(rc != 0)
+            /* Recheck the live state and status immediately before touching
+             * the A53 transport. The request is serialized after OnResume. */
+            if(!system_snapshot_allows_fpkg(monitor))
                 power_monitor_fail_closed(monitor, 0);
-            else if(system_state_allows_fpkg(system_state(pattern)))
+            else
             {
                 int result = fpkg_manager_resume(monitor);
                 int worker_restore_failed = 0;
@@ -1308,14 +1592,21 @@ static void *power_monitor_main(void *arg)
                     monitor->gate_closed = 0;
                     complete_resume_gate_request(monitor, 1);
                 }
-                else if(result < 0)
+                else if(result > 0)
+                {
+                    /* Suspend or shutdown interrupted wait/reinstall; fail
+                     * closed and release the pending ShellCore gate cleanly. */
+                    power_monitor_fail_closed(monitor, 1);
+                    complete_resume_gate_request(monitor, 0);
+                }
+                else
                 {
                     /* An unconfirmed A53 mutation or publication must not be
                      * retried. The gate remains closed until a later
                      * sleep/resume cycle. */
                     monitor->validation_required = 0;
                     monitor->gate_closed = 1;
-                    /* Without an FPKG mount, other apps can still resume safely. */
+                    /* Without an FPKG mount, non-FPKG apps can still resume safely. */
                     complete_resume_gate_request(monitor, monitor->no_retained_mounts);
                 }
             }
@@ -1366,6 +1657,28 @@ int fpkg_manager_prepare_resume_gate(void)
         return 0;
     if(g_resume_gate >= 0)
         return 0;
+    kernel_event_flag_t initial_state_flag = -1;
+    kernel_event_flag_t initial_status_flag = -1;
+    uint64_t initial_pattern = 0;
+    uint64_t initial_status = 0;
+    int have_initial_state =
+        open_system_state_flag(&initial_state_flag, &initial_pattern) == 0;
+    int have_initial_status =
+        open_system_status_flag(&initial_status_flag, &initial_status) == 0;
+    if(have_initial_state)
+        sceKernelCloseEventFlag(initial_state_flag);
+    if(have_initial_status)
+        sceKernelCloseEventFlag(initial_status_flag);
+    unsigned initial_state = have_initial_state
+        ? system_state(initial_pattern) : SYSTEM_STATE_INVALID;
+    if(system_status_requests_full_shutdown(initial_state, initial_status))
+    {
+        __atomic_store_n(&g_shutdown_in_progress, 1, __ATOMIC_RELEASE);
+        klog_printf("kstuff-ng: lifecycle: refusing initial install "
+                    "during shutdown/reboot state=%u status=0x%llx\n",
+                    initial_state, (unsigned long long)initial_status);
+        return -1;
+    }
     if(resolve_fpkg_kekcall_target())
         return -1;
     klog_printf("kstuff-ng: fpkg-resume: resident probe enter fw=%04x getpid=%p gate=%p\n",
@@ -1409,23 +1722,59 @@ int fpkg_manager_start_power_monitor(void)
     g_power_monitor.patch_reuse = FPKG_PATCH_REUSE_NONE;
     g_power_monitor.security_flag_restore_pending = 0;
     g_power_monitor.deferred_resume_polls = 0;
-    if(open_system_state_flag(&g_power_monitor.event_flag, &pattern))
+    g_power_monitor.awake_seen = 0;
+    g_power_monitor.shutdown_from_state100 = 0;
+    uint64_t status = 0;
+    int have_state =
+        open_system_state_flag(&g_power_monitor.event_flag, &pattern) == 0;
+    int have_status =
+        open_system_status_flag(&g_power_monitor.status_flag, &status) == 0;
+    if(!have_status)
+        g_power_monitor.status_flag = -1;
+    unsigned initial_state = have_state
+        ? system_state(pattern) : SYSTEM_STATE_INVALID;
+    /* core_main may have completed just as full shutdown began. Use both the
+     * state value and the power request bits; do not run A53 transport cleanup
+     * in this power-off window. */
+    if(system_status_requests_full_shutdown(initial_state, status))
+    {
+        g_power_monitor.shutdown_from_state100 =
+            initial_state == SYSTEM_STATE_SHUTDOWN_ON_GOING;
+        __atomic_store_n(&g_shutdown_in_progress, 1, __ATOMIC_RELEASE);
+        klog_printf("kstuff-ng: lifecycle: monitor observed initial "
+                    "shutdown state=%u status=0x%llx; A53 work quiesced\n",
+                    initial_state, (unsigned long long)status);
+    }
+    else if(!have_state)
     {
         power_monitor_fail_closed(&g_power_monitor, 0);
     }
-    else
+    else if(!system_state_allows_fpkg(initial_state))
     {
-        /* A non-WORKING baseline must keep plaintext mounts disabled until
-         * the monitor observes a stable return to WORKING. */
-        if(!system_state_allows_fpkg(system_state(pattern)))
+        /* INITIALIZING at boot must not wait for a resume request: keep
+         * readiness closed and install the patch once WORKING is reached. */
+        if(initial_state == SYSTEM_STATE_INITIALIZING ||
+           initial_state == SYSTEM_STATE_INVALID)
+            power_monitor_fail_closed(&g_power_monitor, 0);
+        else
             power_monitor_fail_closed(&g_power_monitor, 1);
     }
-    if(publish_ready(0))
+    /* Core readiness starts closed. Never issue a late kernel control write
+     * after the initial state sample has already identified full shutdown or
+     * while the OS is still initializing. */
+    if(!fpkg_manager_shutting_down() &&
+       initial_state != SYSTEM_STATE_INITIALIZING &&
+       initial_state != SYSTEM_STATE_INVALID && publish_ready(0))
     {
         if(g_power_monitor.event_flag >= 0)
         {
             sceKernelCloseEventFlag(g_power_monitor.event_flag);
             g_power_monitor.event_flag = -1;
+        }
+        if(g_power_monitor.status_flag >= 0)
+        {
+            sceKernelCloseEventFlag(g_power_monitor.status_flag);
+            g_power_monitor.status_flag = -1;
         }
         notify("FPKG readiness could not be closed. FPKG is disabled.");
         return -1;
@@ -1438,9 +1787,16 @@ int fpkg_manager_start_power_monitor(void)
             sceKernelCloseEventFlag(g_power_monitor.event_flag);
             g_power_monitor.event_flag = -1;
         }
-        power_monitor_fail_closed(&g_power_monitor, 0);
-        notify("FPKG power monitor failed.  FPKG is disabled.");
-        return -1;
+        if(g_power_monitor.status_flag >= 0)
+        {
+            sceKernelCloseEventFlag(g_power_monitor.status_flag);
+            g_power_monitor.status_flag = -1;
+        }
+        if(!fpkg_manager_shutting_down())
+            power_monitor_fail_closed(&g_power_monitor, 0);
+        notify("FPKG power monitor thread unavailable; using main thread.");
+        /* Caller can safely use the main thread as the gate consumer. */
+        return 1;
     }
     (void)pthread_detach(g_power_monitor_thread);
     g_power_monitor_started = 1;

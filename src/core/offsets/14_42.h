@@ -64,7 +64,7 @@ DEF(justreturn_pop, justreturn+8)
 DEF(mini_syscore_header, 0xf55168)
 DEF(pop_all_iret, -0xa908f2)
 DEF(pop_all_except_rdi_iret, pop_all_iret+4)
-DEF(push_pop_all_iret, -0xa7e3e0) // IDT vec243/244 trampolines are byte-identical push-all-iret; kept at original draft value
+DEF(push_pop_all_iret, -0xa7e3d8)
 DEF(kernel_pmap_store, 0x2e98ff8)
 DEF(crypt_singleton_array, 0x2ddde70)
 DEF(mov_rax_cr0, -0xa96201)

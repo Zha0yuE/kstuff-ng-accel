@@ -9,14 +9,10 @@
 #include "../include/r0gdb-bootstrap.h"
 #include "fpkg/fpkg_manager.h"
 #include "shellui_patch.h"
-#include "core/diag.h"
+#if KSTUFF_KELF_NO_TF
 #include <ps5/kernel.h>
 #include "uelf/shared_area.h"
 #include "krw_lock.h"
-#include <fcntl.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <time.h>
 
 /* The kernel R/W primitive is not thread-safe; unserialized status reads raced the FPKG install's own copies and returned its bytes. */
 static int status_copyout(uint64_t kaddr, void* dst, size_t len)
@@ -26,8 +22,16 @@ static int status_copyout(uint64_t kaddr, void* dst, size_t len)
     kstuff_krw_unlock();
     return rc;
 }
+#if KSTUFF_FSELF_P3
+#include <fcntl.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <time.h>
+#endif
 extern uint64_t kstuff_shared_area_kernel;
+#endif
 
+#if KSTUFF_FSELF_P3
 /* klog_printf from this process blocks while a game is in the foreground, so the relay loop only queues lines.
    A klog thread and a file thread each drain their own queue; a panic still leaves the synced file. */
 struct p3_queue
@@ -118,6 +122,29 @@ static void p3_relay(const char* fmt, ...)
 #endif
 }
 
+#if KSTUFF_P3_FILE_LOG
+/* Tee for the payload's klog_printf shim (fpkglog_printf): lets kstuff_p3.log
+   capture kernel-log lines such as the FPKG install failure stage. */
+void p3_file_sink(const char* s, size_t n)
+{
+    uint64_t ms = p3_now_ms();
+    char stamped[600];
+    if(n > 512)
+        n = 512;
+    int m = snprintf(stamped, sizeof(stamped), "%lu.%03lu %.*s\n",
+                     (unsigned long)(ms / 1000), (unsigned long)(ms % 1000),
+                     (int)n, s);
+    if(m > 0)
+        p3_queue_put(&s_p3_file, stamped, (size_t)m < sizeof(stamped) ? (size_t)m : sizeof(stamped) - 1);
+}
+#else
+void p3_file_sink(const char* s, size_t n)
+{
+    (void)s;
+    (void)n;
+}
+#endif
+
 static void* p3_klog_thread(void* arg)
 {
     (void)arg;
@@ -165,14 +192,17 @@ static void* p3_writer(void* arg)
             // Bypasses the relay so it keeps beating while the relay loop is stuck.
             last_hb = now;
             int st = s_p3_stage;
+            uint64_t stage_ms = s_p3_stage_ms;
             uint64_t busy = s_p3_klog_busy_since;
+            uint64_t for_ms = (stage_ms && now > stage_ms) ? (now - stage_ms) : 0;
+            uint64_t busy_ms = (busy && now > busy) ? (now - busy) : 0;
             char hb[256];
             int m = snprintf(hb, sizeof(hb),
                 "%lu.%03lu kstuff-ng: DIAG P3 writer hb stage=%s for_ms=%lu iter=%lu klog_busy_ms=%lu\n",
                 (unsigned long)(now / 1000), (unsigned long)(now % 1000),
                 st >= 0 && st < P3_ST_COUNT ? s_p3_stage_names[st] : "?",
-                (unsigned long)(now - s_p3_stage_ms), (unsigned long)s_p3_iter,
-                (unsigned long)(busy ? now - busy : 0));
+                (unsigned long)for_ms, (unsigned long)s_p3_iter,
+                (unsigned long)busy_ms);
             if(m > 0)
             {
                 p3_queue_put(&s_p3_file, hb, (size_t)m < sizeof(hb) ? (size_t)m : sizeof(hb) - 1);
@@ -190,7 +220,8 @@ static void* p3_writer(void* arg)
         write(fd, batch, len);
         fsync(fd);
         __atomic_add_fetch(&s_p3_file.drained, 1, __ATOMIC_RELAXED);
-        uint64_t took = p3_now_ms() - start;
+        uint64_t end = p3_now_ms();
+        uint64_t took = end > start ? end - start : 0;
         if(took >= 1000)
             p3_relay("kstuff-ng: DIAG P3 fsync slow ms=%lu bytes=%lu\n", (unsigned long)took, (unsigned long)len);
     }
@@ -199,7 +230,12 @@ static void* p3_writer(void* arg)
 #endif
 
 #define DIAG_PRINTF p3_relay
+#else
+#define DIAG_PRINTF klog_printf
+#define P3_STAGE(s) ((void)0)
+#endif
 
+#if KSTUFF_FSELF_P3
 /* Prints trace events written since `*seen`; returns whether any were new. */
 static int p3_drain_trace(const struct kstuff_fself_p3* p3, uint64_t* seen)
 {
@@ -225,9 +261,11 @@ static int p3_drain_trace(const struct kstuff_fself_p3* p3, uint64_t* seen)
     }
     return 1;
 }
+#endif
 
 int core_main(void* ds, int a, int b, uintptr_t c, uintptr_t d);
 
+#if KSTUFF_FPKG_P2
 /* 14.22 sleepq_add stores td_wchan at +0xf8 and td_wmesg at +0x100; sx/mtx spin loops read td_state at +0x400 (4 = running). [INFERENCE] same on 14.00. */
 enum { TD_WCHAN = 0xf8, TD_WMESG = 0x100, TD_STATE = 0x400 };
 
@@ -273,6 +311,7 @@ static int is_p2_poisoned_word(uint64_t word)
     return owner == KSTUFF_GP_PROBE_POISON || owner == KSTUFF_IDX_LOCK_POISON
         || owner == KSTUFF_IDX_LOCK_HELD;
 }
+#endif
 
 int patch_app_db(void);
 
@@ -282,7 +321,6 @@ int sceKernelSetProcessName(const char *name);
 int main(void)
 {
     sceKernelSetProcessName("kstuff.elf");
-    load_stamp("start");
     payload_args_t* args = payload_get_args();
     if(!args)
     {
@@ -316,7 +354,6 @@ int main(void)
                        (uintptr_t)&bootstrap,
                        args->kdata_base_addr);
     klog_printf("kstuff-ng: core_main returned %d\n", rv);
-    load_stamp("core_main returned");
     if(rv != 0)
         return rv;
 
@@ -324,6 +361,17 @@ int main(void)
     {
         klog_printf("kstuff-ng: core/hook initialization failed; power monitor not started\n");
         return 1;
+    }
+
+    /* Start the async FPKG power monitor before patch_app_db() so A53
+     * installation overlaps with SQLite app.db setup (up to 5 s busy timeout).
+     * Keep patch_app_db() before ShellUI patching and any main-thread fallback. */
+    int fpkg_monitor_rv = 0;
+    if(fpkg_supported)
+    {
+        klog_printf("kstuff-ng: starting FPKG power monitor (async initial install)\n");
+        fpkg_monitor_rv = fpkg_manager_start_power_monitor();
+        klog_printf("kstuff-ng: fpkg_manager_start_power_monitor -> %d\n", fpkg_monitor_rv);
     }
 
     if(args->payloadout && *args->payloadout == 0)
@@ -339,29 +387,23 @@ int main(void)
     int shellui_rv = start_shellui_patch_thread(fpkg_supported);
     klog_printf("kstuff-ng: start_shellui_patch_thread -> %d\n", shellui_rv);
 
-    load_stamp("load complete");
-    int fpkg_monitor_rv = 0;
-    if(fpkg_supported)
-    {
-        klog_printf("kstuff-ng: starting FPKG power monitor (async initial install)\n");
-        fpkg_monitor_rv = fpkg_manager_start_power_monitor();
-        klog_printf("kstuff-ng: fpkg_manager_start_power_monitor -> %d\n", fpkg_monitor_rv);
-    }
-
-    if(fpkg_monitor_rv)
+    if(fpkg_monitor_rv > 0)
     {
         klog_printf("kstuff-ng: running FPKG power monitor on main thread\n");
         fpkg_manager_run_power_monitor();
     }
-
-    /* The SDK unloads payload code when main returns. Both workers live here. */
-    if((kernel_get_fw_version() >> 16) < 0x1400)
+    else if(fpkg_monitor_rv < 0)
     {
-        for(;;)
-            sleep(1);
+        /* Do not retry a fatally failed readiness publication: leave kernel
+         * hooks resident, but never start an unqualified FPKG monitor. */
+        klog_printf("kstuff-ng: FPKG monitor startup failed; "
+                    "resident retained without new A53 work\n");
     }
 
-    // 14.xx no-TF: UELF can't klog, so relay the lock-owner probe / P2 / P3 / klogk records from the shared area.
+    /* The SDK unloads payload code when main returns. Both workers live here. */
+#if KSTUFF_KELF_NO_TF
+    // UELF can't klog, so relay the lock-owner probe record from the shared area.
+#if KSTUFF_FPKG_P2
     uint64_t p2_seen[4] = {0};
     uint64_t idx_seen[5] = {0};
     struct kstuff_fpkg_p2_clear_stats clear_seen = {0};
@@ -370,10 +412,14 @@ int main(void)
     uint64_t cleanup_seen[3] = {0};
     struct p2_scope_seen scope_seen[SHARED_FPKG_SCOPE_SLOTS] = {0};
     const uint64_t kdata_base = args->kdata_base_addr;
+#endif
+#if KSTUFF_FSELF_P3
     uint64_t p3_lock_seen[10] = {0};
     uint64_t p3_watch_seen[5] = {0};
     uint64_t p3_fself_seen[15] = {0};
+#if KSTUFF_KELF_NO_TF
     uint64_t aslr_seen[3] = {0};
+#endif
     int p3_first_fself = 1;
     uint64_t p3_trace_seen = 0;
     pthread_t p3_klog_td;
@@ -397,12 +443,22 @@ int main(void)
     // Proves the relay itself kept running through a game session; a gap here means the thread was not scheduled.
     enum { P3_ALIVE_MS = 5000 };
     uint64_t p3_last_alive_ms = 0;
+#endif
 #if KSTUFF_KLOGK
     // state, busy, bad, rate, lines/256 last printed: drops are the counters to read when kstuff-k: #n numbers skip.
     uint64_t klogk_seen[5] = {0};
 #endif
+#if KSTUFF_KLOGK && (KSTUFF_P3_FILE_LOG || KSTUFF_DIAG_RETAIL_PROBE)
+    /* Mirror UELF "kstuff-k:" lines from the PRIVLOG ring into klog once the
+     * A53 install is complete (no more installer kernel_copyin contention). */
+    int klogk_mirror = 0;
+    uint64_t klogk_kdata = 0, klogk_total_seen = 0;
+    char klogk_line[512];
+    size_t klogk_line_len = 0;
+#endif
     for(uint64_t seen = 0;;)
     {
+#if KSTUFF_FSELF_P3
 #if KSTUFF_P3_FILE_LOG
         s_p3_iter++;
 #endif
@@ -411,6 +467,9 @@ int main(void)
         const int p3_full_pass = p3_ms - p3_last_full_ms >= P3_FULL_PASS_MS;
         if(p3_full_pass)
             p3_last_full_ms = p3_ms;
+#else
+        const int p3_full_pass = 1;
+#endif
         P3_STAGE(P3_ST_PROBE);
         struct kstuff_gp_probe probe;
         int have_probe = p3_full_pass && kstuff_shared_area_kernel
@@ -426,6 +485,7 @@ int main(void)
                 (unsigned long)probe.ret[0], (unsigned long)probe.ret[1], (unsigned long)probe.ret[2],
                 (unsigned long)probe.ret[3], (unsigned long)probe.ret[4], (unsigned long)probe.ret[5]);
         }
+#if KSTUFF_FPKG_P2
         if(have_probe
         && (probe.p2_hijacks != p2_seen[0] || probe.p2_emulated != p2_seen[1]
          || probe.p2_last_failure != p2_seen[2] || probe.armed != p2_seen[3]))
@@ -518,20 +578,25 @@ int main(void)
         P3_STAGE(P3_ST_SCOPES);
         if(kstuff_shared_area_kernel && p3_full_pass)
             relay_p2_scopes(kdata_base, scope_seen);
-        struct kstuff_aslr_notf aslr;
-        if(p3_full_pass && kstuff_shared_area_kernel
-        && !status_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, aslr_notf),
-                           &aslr, sizeof(aslr))
-        && (aslr.gp_hits != aslr_seen[0] || aslr.hijacks != aslr_seen[1] || aslr.applied != aslr_seen[2]))
+#endif
+#if KSTUFF_KELF_NO_TF && KSTUFF_FSELF_P3
         {
-            aslr_seen[0] = aslr.gp_hits;
-            aslr_seen[1] = aslr.hijacks;
-            aslr_seen[2] = aslr.applied;
-            DIAG_PRINTF("kstuff-ng: DIAG ASLR armed=%lu pending=%lu arm=%lu disarm=%lu gp=%lu hijacks=%lu applied=%lu\n",
-                (unsigned long)aslr.armed, (unsigned long)aslr.pending, (unsigned long)aslr.arm_calls,
-                (unsigned long)aslr.disarm_calls, (unsigned long)aslr.gp_hits,
-                (unsigned long)aslr.hijacks, (unsigned long)aslr.applied);
+            struct kstuff_aslr_notf aslr;
+            if(p3_full_pass && kstuff_shared_area_kernel
+            && !status_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, aslr_notf),
+                               &aslr, sizeof(aslr))
+            && (aslr.gp_hits != aslr_seen[0] || aslr.hijacks != aslr_seen[1] || aslr.applied != aslr_seen[2]))
+            {
+                aslr_seen[0] = aslr.gp_hits;
+                aslr_seen[1] = aslr.hijacks;
+                aslr_seen[2] = aslr.applied;
+                DIAG_PRINTF("kstuff-ng: DIAG ASLR armed=%lu pending=%lu arm=%lu disarm=%lu gp=%lu hijacks=%lu applied=%lu\n",
+                    (unsigned long)aslr.armed, (unsigned long)aslr.pending, (unsigned long)aslr.arm_calls,
+                    (unsigned long)aslr.disarm_calls, (unsigned long)aslr.gp_hits,
+                    (unsigned long)aslr.hijacks, (unsigned long)aslr.applied);
+            }
         }
+#endif
 #if KSTUFF_KLOGK
         struct kstuff_klogk klogk;
         if(p3_full_pass && kstuff_shared_area_kernel
@@ -551,6 +616,7 @@ int main(void)
                 (unsigned long)klogk.bad);
         }
 #endif
+#if KSTUFF_FSELF_P3
         P3_STAGE(P3_ST_P3COPY);
         struct kstuff_fself_p3 p3;
         const int have_p3 = kstuff_shared_area_kernel
@@ -648,9 +714,108 @@ int main(void)
 #endif
         }
         // getppid is hooked, so this enters UELF, which re-poisons "auth sm sx" after a handover.
+#if KSTUFF_KLOGK && (KSTUFF_P3_FILE_LOG || KSTUFF_DIAG_RETAIL_PROBE)
+        if(!fpkg_manager_shutting_down() && !klogk_mirror && p3_full_pass && kstuff_shared_area_kernel)
+        {
+            uint64_t ready = 0;
+            if(!status_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, fpkg_a53_patch_ready),
+                               &ready, sizeof(ready)) && ready)
+            {
+                struct kstuff_klogk k;
+                if(!status_copyout(kstuff_shared_area_kernel + __builtin_offsetof(struct shared_area_layout, klogk),
+                                   &k, sizeof(k)) && k.state == 1 && k.kdata)
+                {
+                    uint64_t total = 0;
+                    if(!status_copyout(k.kdata + KLOGK_PL_TOTAL, &total, sizeof(total)))
+                    {
+                        klogk_kdata = k.kdata;
+                        klogk_total_seen = total;
+                        klogk_mirror = 1;
+                        p3_relay("kstuff-ng: DIAG klogk mirror enabled at total=0x%lx\n",
+                                 (unsigned long)total);
+                    }
+                }
+            }
+        }
+        if(klogk_mirror && !fpkg_manager_shutting_down())
+        {
+            uint64_t total = 0;
+            if(!status_copyout(klogk_kdata + KLOGK_PL_TOTAL, &total, sizeof(total)))
+            {
+                uint64_t delta = total - klogk_total_seen;
+                if(delta > KLOGK_PL_TEXT_SIZE)
+                {
+                    klogk_total_seen = total - KLOGK_PL_TEXT_SIZE;
+                    delta = KLOGK_PL_TEXT_SIZE;
+                }
+                while(delta)
+                {
+                    uint32_t off = (uint32_t)(klogk_total_seen % KLOGK_PL_TEXT_SIZE);
+                    size_t chunk = KLOGK_PL_TEXT_SIZE - off;
+                    if(chunk > delta) chunk = (size_t)delta;
+                    if(chunk > sizeof(klogk_line)) chunk = sizeof(klogk_line);
+                    char buf[512];
+                    if(status_copyout(klogk_kdata + KLOGK_PL_TEXT + off, buf, chunk))
+                        break;
+                    for(size_t i = 0; i < chunk; i++)
+                    {
+                        char c = buf[i];
+                        if(c == '\n')
+                        {
+                            if(klogk_line_len)
+                            {
+                                klogk_line[klogk_line_len] = 0;
+                                if(klogk_line_len >= 10
+                                && !memcmp(klogk_line, "kstuff-k:", 9))
+                                {
+#if KSTUFF_P3_FILE_LOG
+                                    char stamped[sizeof(klogk_line) + 32];
+                                    int m = snprintf(stamped, sizeof(stamped),
+                                                     "%lu.%03lu %s\n",
+                                                     (unsigned long)(p3_now_ms() / 1000),
+                                                     (unsigned long)(p3_now_ms() % 1000),
+                                                     klogk_line);
+                                    if(m > 0)
+                                        p3_queue_put(&s_p3_file, stamped,
+                                                     (size_t)m < sizeof(stamped) ? (size_t)m : sizeof(stamped) - 1);
+#endif
+#if KSTUFF_DIAG_RETAIL_PROBE
+                                    if(strstr(klogk_line, "DIAGSV")
+                                    || strstr(klogk_line, "DIAGNM")
+                                    || strstr(klogk_line, "fpkg trace")
+                                    || strstr(klogk_line, "P2 gp sbl")
+                                    || strstr(klogk_line, "P2 gp kms")
+                                    || strstr(klogk_line, "P2 verify")
+                                    || strstr(klogk_line, "P2 idx"))
+                                        p3_relay("kstuff-ng: %s\n", klogk_line);
+#endif
+                                }
+                                klogk_line_len = 0;
+                            }
+                        }
+                        else if(klogk_line_len + 1 < sizeof(klogk_line))
+                            klogk_line[klogk_line_len++] = c;
+                    }
+                    klogk_total_seen += chunk;
+                    delta -= chunk;
+                }
+            }
+        }
+#endif
         P3_STAGE(P3_ST_GETPPID);
         (void)getppid();
         P3_STAGE(P3_ST_SLEEP);
+#if KSTUFF_KLOGK && (KSTUFF_P3_FILE_LOG || KSTUFF_DIAG_RETAIL_PROBE)
+        if(klogk_mirror && !fpkg_manager_shutting_down())
+            p3_last_event_ms = p3_ms;
+#endif
         usleep(p3_ms - p3_last_event_ms < P3_FAST_MS ? P3_FAST_POLL_US : P3_POLL_US);
+#else
+        sleep(1);
+#endif
     }
+#else
+    for(;;)
+        sleep(1);
+#endif
 }
